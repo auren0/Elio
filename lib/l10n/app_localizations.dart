@@ -170,6 +170,18 @@ const _ru = <String, String>{
   'Unprocessed objects': 'Необработанных объектов',
   'Media accepted': 'Медиа принято',
   'Catalog media': 'Медиа в каталоге',
+  'Move blocked: the computer sent no signature for "{name}". All originals are kept on the phone.':
+      'Перемещение отклонено: компьютер не подписал квитанцию для «{name}». Все оригиналы остались на телефоне.',
+  'Move blocked: the signature for "{name}" is not valid. Pair the devices again. All originals are kept on the phone.':
+      'Перемещение отклонено: подпись квитанции для «{name}» недействительна. Выполните сопряжение заново. Все оригиналы остались на телефоне.',
+  'Move blocked: the receipt from the computer does not match the sent file "{name}". All originals are kept on the phone.':
+      'Перемещение отклонено: квитанция компьютера не совпадает с отправленным файлом «{name}». Все оригиналы остались на телефоне.',
+  'Move blocked: the receipt for "{name}" is expired or invalid. All originals are kept on the phone.':
+      'Перемещение отклонено: квитанция для «{name}» просрочена или некорректна. Все оригиналы остались на телефоне.',
+  'Move is limited to {max} files; {count} are selected. Nothing was copied or removed.':
+      'Переместить можно не больше {max} файлов за раз, выбрано: {count}. Ничего не копировалось и не удалялось.',
+  'Move cancelled: copy transfer did not complete. All originals are kept on the phone. {error}':
+      'Перемещение отменено: копирование не завершено. Все оригиналы остались на телефоне. {error}',
   'Show': 'Показать',
   'Hide': 'Скрыть',
   'Service files hidden: {count}': 'Скрыто служебных файлов: {count}',

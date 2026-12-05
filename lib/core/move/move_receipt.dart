@@ -7,6 +7,30 @@ import 'package:crypto/crypto.dart';
 
 import '../transfers/file_integrity.dart';
 
+/// What the phone itself sent for one file. A Move receipt is only accepted
+/// when it matches these values, and only these values reach MediaStore.
+class SentMoveItem {
+  const SentMoveItem({
+    required this.moveOpId,
+    required this.sourceUri,
+    required this.mediaId,
+    required this.name,
+    required this.size,
+    required this.generation,
+    required this.sha256,
+  });
+
+  final String moveOpId, sourceUri, name, sha256;
+  final int mediaId, size, generation;
+}
+
+enum MoveReceiptRejection { unsigned, badSignature, mismatch, invalid }
+
+class MoveReceiptRejected extends FormatException {
+  const MoveReceiptRejected(this.kind, String message) : super(message);
+  final MoveReceiptRejection kind;
+}
+
 /// Extracts an [RSAPublicKey] from an X.509 certificate in PEM format.
 RSAPublicKey rsaPublicKeyFromCertPem(String certPem) {
   final parsed = X509Utils.x509CertificateFromPem(certPem);
@@ -225,60 +249,19 @@ class VerifiedCopyReceipt {
     required int currentSourceGeneration,
     int? expectedSourceSize,
     String? expectedSha256,
+    String? expectedMoveOpId,
+    int? expectedMediaId,
     int? nowMs,
     bool requireSignature = false,
     bool verifyLocalDestination = false,
   }) async {
-    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-
-    if (operationType != MoveOperationType.move) {
-      throw const FormatException('Cannot authorize deletion: receipt was issued for Copy, not Move');
-    }
-
-    if (now > expiresAt) {
-      throw const FormatException('Cannot authorize deletion: verified copy receipt has expired');
-    }
-
-    if (peerFingerprint != actualPeerFingerprint) {
-      throw const FormatException('Cannot authorize deletion: peer certificate fingerprint mismatch');
-    }
-
-    if (actualReceiverFingerprint != null &&
-        receiverFingerprint.isNotEmpty &&
-        receiverFingerprint != actualReceiverFingerprint) {
-      throw const FormatException('Cannot authorize deletion: receiver certificate fingerprint mismatch');
-    }
-
-    if (sourceUri != actualSourceUri) {
-      throw const FormatException('Cannot authorize deletion: source URI does not match receipt');
-    }
-
-    if (sourceGeneration != currentSourceGeneration) {
-      throw const FormatException(
-        'Cannot authorize deletion: source item was modified on device after copying (generation changed)',
-      );
-    }
-
-    if (verifiedBytes <= 0) {
-      throw const FormatException('Cannot authorize deletion: receipt reports zero verified bytes');
-    }
-
-    if (destinationSha256.isEmpty || destinationSha256.length != 64) {
-      throw const FormatException('Cannot authorize deletion: receipt lacks valid destination SHA-256');
-    }
-
-    if (expectedSourceSize != null && verifiedBytes != expectedSourceSize) {
-      throw const FormatException('Cannot authorize deletion: verified bytes do not match expected source size');
-    }
-
-    if (expectedSha256 != null && destinationSha256 != expectedSha256) {
-      throw const FormatException('Cannot authorize deletion: verified hash does not match expected source hash');
-    }
-
-    // Cryptographic signature check
+    // Authenticate the receipt before trusting any of its fields.
     if (signature != null || requireSignature) {
       if (signature == null || signature!.isEmpty) {
-        throw const FormatException('Cannot authorize deletion: receipt lacks cryptographic signature');
+        throw const MoveReceiptRejected(
+          MoveReceiptRejection.unsigned,
+          'Cannot authorize deletion: receipt lacks cryptographic signature',
+        );
       }
 
       if (trustedReceiverCertificatePem != null || trustedReceiverPublicKey != null) {
@@ -287,11 +270,73 @@ class VerifiedCopyReceipt {
           trustedReceiverPublicKey: trustedReceiverPublicKey,
         );
         if (!isValid) {
-          throw const FormatException(
+          throw const MoveReceiptRejected(
+            MoveReceiptRejection.badSignature,
             'Cannot authorize deletion: cryptographic signature verification failed (tampered or forged receipt)',
           );
         }
+      } else if (requireSignature) {
+        throw const MoveReceiptRejected(
+          MoveReceiptRejection.badSignature,
+          'Cannot authorize deletion: no trusted receiver key to verify the signature',
+        );
       }
+    }
+
+    Never reject(String reason, [MoveReceiptRejection kind = MoveReceiptRejection.mismatch]) =>
+        throw MoveReceiptRejected(kind, 'Cannot authorize deletion: $reason');
+
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+
+    if (operationType != MoveOperationType.move) {
+      reject('receipt was issued for Copy, not Move', MoveReceiptRejection.invalid);
+    }
+
+    if (now > expiresAt) {
+      reject('verified copy receipt has expired', MoveReceiptRejection.invalid);
+    }
+
+    if (peerFingerprint != actualPeerFingerprint) {
+      reject('peer certificate fingerprint mismatch');
+    }
+
+    if (actualReceiverFingerprint != null &&
+        receiverFingerprint.isNotEmpty &&
+        receiverFingerprint != actualReceiverFingerprint) {
+      reject('receiver certificate fingerprint mismatch');
+    }
+
+    if (expectedMoveOpId != null && moveOpId != expectedMoveOpId) {
+      reject('Move operation ID does not match the sent file');
+    }
+
+    if (sourceUri != actualSourceUri) {
+      reject('source URI does not match receipt');
+    }
+
+    if (expectedMediaId != null && sourceMediaId != expectedMediaId) {
+      reject('source media ID does not match receipt');
+    }
+
+    if (sourceGeneration != currentSourceGeneration) {
+      reject('source item was modified on device after copying (generation changed)');
+    }
+
+    if (verifiedBytes <= 0) {
+      reject('receipt reports zero verified bytes', MoveReceiptRejection.invalid);
+    }
+
+    if (destinationSha256.isEmpty || destinationSha256.length != 64) {
+      reject('receipt lacks valid destination SHA-256', MoveReceiptRejection.invalid);
+    }
+
+    if (expectedSourceSize != null &&
+        (verifiedBytes != expectedSourceSize || sourceSize != expectedSourceSize)) {
+      reject('verified bytes do not match expected source size');
+    }
+
+    if (expectedSha256 != null && destinationSha256 != expectedSha256) {
+      reject('verified hash does not match expected source hash');
     }
 
     // Disk reverification only when destination is local to this device.

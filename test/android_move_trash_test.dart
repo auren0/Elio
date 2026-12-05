@@ -9,6 +9,8 @@ import 'package:elio/core/move/move_receipt_store.dart';
 import 'package:elio/core/move/move_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/move_expectations.dart';
+
 void main() {
   group('Android Move Phase 2 — MediaStore Trash Integration Tests', () {
     late Directory tempDir;
@@ -176,6 +178,7 @@ void main() {
       backend.currentSourceGeneration = 6;
       final state = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: peerFingerprint,
         actualReceiverFingerprint: receiverFingerprint,
         trustedReceiverPublicKey: receiverPublicKey,
@@ -210,6 +213,7 @@ void main() {
 
       final state = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: peerFingerprint,
         actualReceiverFingerprint: receiverFingerprint,
         trustedReceiverPublicKey: receiverPublicKey,
@@ -231,6 +235,7 @@ void main() {
 
       final state = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: peerFingerprint,
         actualReceiverFingerprint: receiverFingerprint,
         trustedReceiverPublicKey: receiverPublicKey,
@@ -259,6 +264,7 @@ void main() {
 
       final state = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: peerFingerprint,
         actualReceiverFingerprint: receiverFingerprint,
         trustedReceiverPublicKey: receiverPublicKey,
@@ -325,6 +331,7 @@ void main() {
 
       final batchResults = await coordinator.executeBatchMove(
         receipts: [r1, r2, r3],
+        sentItems: [r1, r2, r3].map(sentFor).toList(),
         actualPeerFingerprint: peerFingerprint,
         actualReceiverFingerprint: receiverFingerprint,
         trustedReceiverPublicKey: receiverPublicKey,
@@ -381,12 +388,12 @@ void main() {
       final receipt = makeSignedReceipt();
 
       expect(
-        () => backend.requestDeletion(receipt: receipt, isDryRun: false),
+        () => backend.requestDeletion(item: sentFor(receipt), isDryRun: false),
         throwsStateError,
       );
 
       expect(
-        () => backend.requestBatchDeletion(receipts: [receipt], isDryRun: false),
+        () => backend.requestBatchDeletion(items: [sentFor(receipt)], isDryRun: false),
         throwsStateError,
       );
     });

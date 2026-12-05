@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:elio/core/move/android_move_foundation.dart';
+import 'package:elio/core/move/android_move_gate.dart';
 import 'package:elio/core/security/device_identity.dart';
 import 'package:elio/core/security/trusted_devices.dart';
 import 'package:elio/core/transfers/android_companion_transfer.dart';
@@ -10,6 +12,7 @@ import 'package:elio/features/transfers/android_companion_screen.dart';
 import 'package:elio/features/transfers/companion_widgets.dart';
 import 'package:elio/l10n/app_localizations.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -535,5 +538,67 @@ void main() {
     expect(find.text('Pixel 8'), findsNothing);
 
     await tester.pumpWidget(const SizedBox());
+  });
+
+  group('Move batch limit', () {
+    Future<List<String>> pressMove(WidgetTester tester, int count) async {
+      const channel = MethodChannel('elio/android_companion');
+      final calls = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call.method);
+        return null;
+      });
+      AndroidMoveTestGate.setTestMode(true);
+      addTearDown(() => AndroidMoveTestGate.setTestMode(false));
+      tester.view.physicalSize = const Size(800, 6000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AndroidCompanionScreen(
+            initialAddresses: const [_loopback],
+            debugIdentity: own,
+            initialPeers: const [],
+            debugPhoneSelection: [
+              for (var i = 0; i < count; i++)
+                {'token': 't$i', 'name': 'p$i.jpg', 'uri': 'u$i', 'size': 1},
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final button = find.byKey(const ValueKey('phone-test-move'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      return calls;
+    }
+
+    testWidgets('51 files are refused before anything is copied', (
+      tester,
+    ) async {
+      final calls = await pressMove(tester, androidMoveMaxItems + 1);
+      expect(
+        find.text(
+          'Move is limited to 50 files; 51 are selected. Nothing was copied or removed.',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('confirm-dev-move-test-btn')),
+        findsNothing,
+      );
+      expect(calls, isNot(contains('stage')));
+    });
+
+    testWidgets('50 files reach the confirmation dialog', (tester) async {
+      await pressMove(tester, androidMoveMaxItems);
+      expect(
+        find.byKey(const ValueKey('confirm-dev-move-test-btn')),
+        findsOneWidget,
+      );
+    });
   });
 }

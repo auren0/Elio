@@ -8,6 +8,10 @@ import 'move_receipt.dart';
 import 'move_receipt_store.dart';
 import 'move_state.dart';
 
+/// Largest batch one MediaStore trash request accepts. Must not exceed
+/// `MAX_BATCH_SIZE` in MediaStoreTrashBridge.kt.
+const androidMoveMaxItems = 50;
+
 /// Deletion strategy used with Android MediaStore.
 enum AndroidMediaStoreStrategy {
   /// Uses MediaStore.createTrashRequest (Android 11+ / API 30+).
@@ -162,12 +166,12 @@ abstract class AndroidMoveBackend {
   Future<AndroidMoveCapability> checkCapability();
 
   Future<AndroidMoveExecutionResult> requestDeletion({
-    required VerifiedCopyReceipt receipt,
+    required SentMoveItem item,
     required bool isDryRun,
   });
 
   Future<AndroidMoveBatchExecutionResult> requestBatchDeletion({
-    required List<VerifiedCopyReceipt> receipts,
+    required List<SentMoveItem> items,
     required bool isDryRun,
   });
 
@@ -222,28 +226,28 @@ class AndroidMediaStoreNativeBackend implements AndroidMoveBackend {
 
   @override
   Future<AndroidMoveBatchExecutionResult> requestBatchDeletion({
-    required List<VerifiedCopyReceipt> receipts,
+    required List<SentMoveItem> items,
     required bool isDryRun,
   }) async {
     // Security gate check
     AndroidMoveTestGate.assertMoveAllowed(isDryRun: isDryRun);
 
-    if (receipts.isEmpty) {
+    if (items.isEmpty) {
       return const AndroidMoveBatchExecutionResult(
         status: AndroidMoveBatchStatus.completed,
         items: [],
       );
     }
 
-    final rawItems = receipts
+    final rawItems = items
         .map(
-          (r) => {
-            'moveOpId': r.moveOpId,
-            'uri': r.sourceUri,
-            'mediaId': r.sourceMediaId,
-            'name': r.sourceName,
-            'size': r.sourceSize,
-            'generation': r.sourceGeneration,
+          (sent) => {
+            'moveOpId': sent.moveOpId,
+            'uri': sent.sourceUri,
+            'mediaId': sent.mediaId,
+            'name': sent.name,
+            'size': sent.size,
+            'generation': sent.generation,
           },
         )
         .toList();
@@ -313,10 +317,10 @@ class AndroidMediaStoreNativeBackend implements AndroidMoveBackend {
 
   @override
   Future<AndroidMoveExecutionResult> requestDeletion({
-    required VerifiedCopyReceipt receipt,
+    required SentMoveItem item,
     required bool isDryRun,
   }) async {
-    final batchResult = await requestBatchDeletion(receipts: [receipt], isDryRun: isDryRun);
+    final batchResult = await requestBatchDeletion(items: [item], isDryRun: isDryRun);
 
     return switch (batchResult.status) {
       AndroidMoveBatchStatus.completed => () {
@@ -418,7 +422,7 @@ class AndroidMoveDryRunBackend implements AndroidMoveBackend {
 
   @override
   Future<AndroidMoveBatchExecutionResult> requestBatchDeletion({
-    required List<VerifiedCopyReceipt> receipts,
+    required List<SentMoveItem> items,
     required bool isDryRun,
   }) async {
     if (!isDryRun) {
@@ -427,17 +431,17 @@ class AndroidMoveDryRunBackend implements AndroidMoveBackend {
       );
     }
 
-    final items = <AndroidMoveItemResult>[];
-    for (final r in receipts) {
+    final results = <AndroidMoveItemResult>[];
+    for (final r in items) {
       dryRunLog.add(
         '[DRY RUN] requestBatchDeletion for: ${r.sourceUri} (moveOpId: ${r.moveOpId})',
       );
 
-      final currentGen = currentSourceGeneration ?? r.sourceGeneration;
-      if (currentGen != r.sourceGeneration) {
+      final currentGen = currentSourceGeneration ?? r.generation;
+      if (currentGen != r.generation) {
         return AndroidMoveBatchExecutionResult(
           status: AndroidMoveBatchStatus.aborted,
-          errorMessage: 'Source generation altered on device for ${r.sourceName}',
+          errorMessage: 'Source generation altered on device for ${r.name}',
           items: [
             AndroidMoveItemResult(
               moveOpId: r.moveOpId,
@@ -452,7 +456,7 @@ class AndroidMoveDryRunBackend implements AndroidMoveBackend {
       if (!sourceExists) {
         return AndroidMoveBatchExecutionResult(
           status: AndroidMoveBatchStatus.aborted,
-          errorMessage: 'Source item not found on device: ${r.sourceName}',
+          errorMessage: 'Source item not found on device: ${r.name}',
           items: [
             AndroidMoveItemResult(
               moveOpId: r.moveOpId,
@@ -473,7 +477,7 @@ class AndroidMoveDryRunBackend implements AndroidMoveBackend {
         AndroidMoveOutcome.error => AndroidMoveItemOutcome.error,
       };
 
-      items.add(
+      results.add(
         AndroidMoveItemResult(
           moveOpId: r.moveOpId,
           uri: r.sourceUri,
@@ -495,17 +499,17 @@ class AndroidMoveDryRunBackend implements AndroidMoveBackend {
 
     return AndroidMoveBatchExecutionResult(
       status: batchStatus,
-      items: items,
+      items: results,
       errorMessage: simulatedError,
     );
   }
 
   @override
   Future<AndroidMoveExecutionResult> requestDeletion({
-    required VerifiedCopyReceipt receipt,
+    required SentMoveItem item,
     required bool isDryRun,
   }) async {
-    final batchRes = await requestBatchDeletion(receipts: [receipt], isDryRun: isDryRun);
+    final batchRes = await requestBatchDeletion(items: [item], isDryRun: isDryRun);
 
     return switch (batchRes.status) {
       AndroidMoveBatchStatus.completed => () {
@@ -566,9 +570,14 @@ class AndroidMoveCoordinator {
   /// Per-item error descriptions.
   final Map<String, String> lastItemErrors = {};
 
+  /// Set when a receipt failed verification; nothing was dispatched then.
+  MoveReceiptRejection? lastRejection;
+  String? rejectedName;
+
   /// Executes Move for a single verified receipt.
   Future<MoveState> executeMove({
     required VerifiedCopyReceipt receipt,
+    required SentMoveItem sent,
     required String actualPeerFingerprint,
     String? actualReceiverFingerprint,
     String? trustedReceiverCertificatePem,
@@ -578,6 +587,7 @@ class AndroidMoveCoordinator {
   }) async {
     final batchResults = await executeBatchMove(
       receipts: [receipt],
+      sentItems: [sent],
       actualPeerFingerprint: actualPeerFingerprint,
       actualReceiverFingerprint: actualReceiverFingerprint,
       trustedReceiverCertificatePem: trustedReceiverCertificatePem,
@@ -590,8 +600,11 @@ class AndroidMoveCoordinator {
   }
 
   /// Executes batch Move for multiple verified receipts in a single user confirmation.
+  /// `sentItems[i]` is what the phone sent for `receipts[i]`. One rejected
+  /// receipt keeps every original of the batch.
   Future<Map<String, MoveState>> executeBatchMove({
     required List<VerifiedCopyReceipt> receipts,
+    required List<SentMoveItem> sentItems,
     required String actualPeerFingerprint,
     String? actualReceiverFingerprint,
     String? trustedReceiverCertificatePem,
@@ -602,6 +615,8 @@ class AndroidMoveCoordinator {
     final results = <String, MoveState>{};
     lastErrorReason = null;
     lastItemErrors.clear();
+    lastRejection = null;
+    rejectedName = null;
 
     if (receipts.isEmpty) return results;
 
@@ -618,10 +633,24 @@ class AndroidMoveCoordinator {
       }
     }
 
+    final distinct =
+        receipts.map((r) => r.receiptId).toSet().length == receipts.length &&
+        sentItems.map((s) => s.moveOpId).toSet().length == sentItems.length;
+    if (receipts.length != sentItems.length || !distinct) {
+      lastRejection = MoveReceiptRejection.mismatch;
+      rejectedName = sentItems.firstOrNull?.name;
+      lastErrorReason = 'Receipts do not correspond one-to-one to the sent files';
+      return {for (final r in receipts) r.receiptId: MoveState.sourceRetained};
+    }
+
     final validReceipts = <VerifiedCopyReceipt>[];
+    final expected = <String, SentMoveItem>{};
 
     // Step 1: Pre-authorization validation for all receipts
-    for (final receipt in receipts) {
+    for (var i = 0; i < receipts.length; i++) {
+      final receipt = receipts[i];
+      final sent = sentItems[i];
+      expected[receipt.receiptId] = sent;
       await receiptStore.recordReceipt(receipt);
       debugPrint('[ELIO_MOVE] Coordinator: Validating receipt ${receipt.receiptId} (moveOpId: ${receipt.moveOpId})');
 
@@ -631,14 +660,20 @@ class AndroidMoveCoordinator {
           actualReceiverFingerprint: actualReceiverFingerprint,
           trustedReceiverCertificatePem: trustedReceiverCertificatePem,
           trustedReceiverPublicKey: trustedReceiverPublicKey,
-          actualSourceUri: receipt.sourceUri,
-          currentSourceGeneration: receipt.sourceGeneration,
-          requireSignature: receipt.signature != null,
+          actualSourceUri: sent.sourceUri,
+          currentSourceGeneration: sent.generation,
+          expectedSourceSize: sent.size,
+          expectedSha256: sent.sha256,
+          expectedMoveOpId: sent.moveOpId,
+          expectedMediaId: sent.mediaId,
+          requireSignature: true,
           verifyLocalDestination: verifyLocalDestination,
         );
         debugPrint('[ELIO_MOVE] Coordinator: Receipt ${receipt.receiptId} passed cryptographic and identity validation');
       } catch (e) {
         final errText = 'Pre-authorization validation failed: $e';
+        lastRejection ??= e is MoveReceiptRejected ? e.kind : MoveReceiptRejection.invalid;
+        rejectedName ??= sent.name;
         debugPrint('[ELIO_MOVE] Coordinator: Receipt ${receipt.receiptId} rejected: $errText');
         lastErrorReason = errText;
         lastItemErrors[receipt.receiptId] = errText;
@@ -657,6 +692,8 @@ class AndroidMoveCoordinator {
         final destOk = await receiptStore.reverifyDestination(receipt);
         if (!destOk) {
           const errText = 'Destination file altered or missing on disk prior to confirmation';
+          lastRejection ??= MoveReceiptRejection.invalid;
+          rejectedName ??= sent.name;
           debugPrint('[ELIO_MOVE] Coordinator: Receipt ${receipt.receiptId} rejected: $errText');
           lastErrorReason = errText;
           lastItemErrors[receipt.receiptId] = errText;
@@ -672,6 +709,21 @@ class AndroidMoveCoordinator {
       }
 
       validReceipts.add(receipt);
+    }
+
+    if (lastRejection != null) {
+      for (final receipt in validReceipts) {
+        const reason = 'Original retained: another receipt in this batch was rejected';
+        lastItemErrors[receipt.receiptId] = reason;
+        await receiptStore.updateState(
+          receipt.receiptId,
+          MoveState.sourceRetained,
+          reason: reason,
+          isDryRun: isDryRun,
+        );
+        results[receipt.receiptId] = MoveState.sourceRetained;
+      }
+      return results;
     }
 
     if (validReceipts.isEmpty) {
@@ -737,7 +789,7 @@ class AndroidMoveCoordinator {
     // Step 4: Dispatch batch trash request to Android backend
     debugPrint('[ELIO_MOVE] Coordinator: Dispatching ${authorizedReceipts.length} item(s) to backend');
     final batchResult = await backend.requestBatchDeletion(
-      receipts: authorizedReceipts,
+      items: [for (final r in authorizedReceipts) expected[r.receiptId]!],
       isDryRun: isDryRun,
     );
     debugPrint('[ELIO_MOVE] Coordinator: Backend returned status=${batchResult.status}, items=${batchResult.items.length}');

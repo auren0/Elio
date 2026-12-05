@@ -10,6 +10,8 @@ import 'package:elio/core/move/move_receipt_store.dart';
 import 'package:elio/core/move/move_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/move_expectations.dart';
+
 void main() {
   group('MoveStateMachine Tests', () {
     test('enforces linear forward progression through verified states', () {
@@ -501,7 +503,7 @@ void main() {
       if (await tempDir.exists()) await tempDir.delete(recursive: true);
     });
 
-    VerifiedCopyReceipt makeReceipt() => VerifiedCopyReceipt(
+    VerifiedCopyReceipt makeReceipt() => signedBy('server', VerifiedCopyReceipt(
       receiptId: 'rc-android',
       transferId: 'tx-android',
       moveOpId: 'op-android-1',
@@ -520,7 +522,7 @@ void main() {
       verifiedAt: 1000,
       operationType: MoveOperationType.move,
       expiresAt: DateTime.now().millisecondsSinceEpoch + 100000,
-    );
+    ));
 
     test('completes dry-run lifecycle smoothly to dryRunSuccess state without modifying media', () async {
       final backend = AndroidMoveDryRunBackend();
@@ -529,7 +531,9 @@ void main() {
 
       final state = await coordinator.executeMove(
         receipt: makeReceipt(),
+        sent: sentFor(makeReceipt()),
         actualPeerFingerprint: 'peer-sha256',
+        trustedReceiverCertificatePem: fixtureCertificate('server'),
         confirmMoveWithUser: (_) async => true,
         isDryRun: true,
       );
@@ -546,7 +550,7 @@ void main() {
     test('DryRunBackend strictly rejects deletion execution when isDryRun is false', () async {
       final backend = AndroidMoveDryRunBackend();
       expect(
-        () => backend.requestDeletion(receipt: makeReceipt(), isDryRun: false),
+        () => backend.requestDeletion(item: sentFor(makeReceipt()), isDryRun: false),
         throwsStateError,
       );
     });
@@ -558,7 +562,9 @@ void main() {
 
       final state = await coordinator.executeMove(
         receipt: makeReceipt(),
+        sent: sentFor(makeReceipt()),
         actualPeerFingerprint: 'peer-sha256',
+        trustedReceiverCertificatePem: fixtureCertificate('server'),
         confirmMoveWithUser: (_) async => false, // User denies!
         isDryRun: true,
       );
@@ -575,7 +581,9 @@ void main() {
 
       final state = await coordinator.executeMove(
         receipt: makeReceipt(),
+        sent: sentFor(makeReceipt()),
         actualPeerFingerprint: 'peer-sha256',
+        trustedReceiverCertificatePem: fixtureCertificate('server'),
         confirmMoveWithUser: (_) async => true,
         isDryRun: true,
       );
@@ -591,7 +599,9 @@ void main() {
 
       final state = await coordinator.executeMove(
         receipt: makeReceipt(),
+        sent: sentFor(makeReceipt()),
         actualPeerFingerprint: 'peer-sha256',
+        trustedReceiverCertificatePem: fixtureCertificate('server'),
         confirmMoveWithUser: (_) async => true,
         isDryRun: true,
       );

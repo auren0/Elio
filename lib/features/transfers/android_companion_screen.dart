@@ -39,6 +39,20 @@ class _UiMessage {
   String render(BuildContext context) => context.trf(template, args);
 }
 
+/// Message shown when a Move receipt is rejected. `{name}` is the file.
+@visibleForTesting
+String moveRejectionTemplate(MoveReceiptRejection rejection) =>
+    switch (rejection) {
+      MoveReceiptRejection.unsigned =>
+        'Move blocked: the computer sent no signature for "{name}". All originals are kept on the phone.',
+      MoveReceiptRejection.badSignature =>
+        'Move blocked: the signature for "{name}" is not valid. Pair the devices again. All originals are kept on the phone.',
+      MoveReceiptRejection.mismatch =>
+        'Move blocked: the receipt from the computer does not match the sent file "{name}". All originals are kept on the phone.',
+      MoveReceiptRejection.invalid =>
+        'Move blocked: the receipt for "{name}" is expired or invalid. All originals are kept on the phone.',
+    };
+
 class AndroidCompanionScreen extends StatefulWidget {
   const AndroidCompanionScreen({
     super.key,
@@ -47,6 +61,7 @@ class AndroidCompanionScreen extends StatefulWidget {
     this.debugBinder,
     this.debugIdentity,
     this.initialPeers,
+    this.debugPhoneSelection,
   });
 
   /// Test seams. Production screens discover the real interfaces, use the
@@ -56,6 +71,9 @@ class AndroidCompanionScreen extends StatefulWidget {
   final CompanionBinder? debugBinder;
   final DeviceIdentity? debugIdentity;
   final List<TrustedDevice>? initialPeers;
+
+  /// Test seam: shows the phone layout with these originals already selected.
+  final List<Map<String, dynamic>>? debugPhoneSelection;
 
   @override
   State<AndroidCompanionScreen> createState() => _AndroidCompanionScreenState();
@@ -96,6 +114,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
   @override
   void initState() {
     super.initState();
+    picked = [...?widget.debugPhoneSelection];
     destination = widget.initialDestination;
     port.addListener(_validatePort);
     receiver = CompanionReceiverController(
@@ -762,6 +781,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
   Future<void> send({
     bool isMove = false,
     List<VerifiedCopyReceipt>? collectedMoveReceipts,
+    List<SentMoveItem>? collectedSentItems,
   }) async {
     var verified = 0;
     String? current;
@@ -899,6 +919,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
               ),
             );
           }
+          final moveOpId = isMove ? newCompanionId() : null;
           final moveReceipt = await AndroidCompanionTransfer.send(
             host: host.text.trim(),
             port: targetPort,
@@ -913,10 +934,21 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
               newTracker.updateFileProgress(sent);
             },
             isMove: isMove,
-            moveOpId: isMove ? newCompanionId() : null,
+            moveOpId: moveOpId,
           );
           if (isMove && moveReceipt != null) {
             collectedMoveReceipts?.add(moveReceipt);
+            collectedSentItems?.add(
+              SentMoveItem(
+                moveOpId: moveOpId!,
+                sourceUri: item.uri,
+                mediaId: item.mediaId,
+                name: item.name,
+                size: item.size,
+                generation: item.generation,
+                sha256: item.sha256,
+              ),
+            );
           }
           newTracker.markVerifying();
           verified++;
@@ -1056,6 +1088,15 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
   Future<void> _startTestMoveFlow() async {
     if (picked.isEmpty) return;
     if (!AndroidMoveTestGate.isTestModeEnabled) return;
+    if (picked.length > androidMoveMaxItems) {
+      setState(() {
+        phoneStatus = _UiMessage(
+          'Move is limited to {max} files; {count} are selected. Nothing was copied or removed.',
+          {'max': '$androidMoveMaxItems', 'count': '${picked.length}'},
+        );
+      });
+      return;
+    }
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1134,8 +1175,13 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
 
     // 1. Perform authenticated Copy to Windows, requesting signed Move receipts
     final receipts = <VerifiedCopyReceipt>[];
+    final sentItems = <SentMoveItem>[];
     debugPrint('[ELIO_MOVE] Stage: AuthenticatedCopyStarting | Sending ${picked.length} item(s)');
-    await send(isMove: true, collectedMoveReceipts: receipts);
+    await send(
+      isMove: true,
+      collectedMoveReceipts: receipts,
+      collectedSentItems: sentItems,
+    );
 
     // 2. If copy succeeded and all receipts were received from Windows, proceed
     if (!mounted) return;
@@ -1143,7 +1189,10 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
       debugPrint('[ELIO_MOVE] Copy transfer did not complete successfully (tracker state: ${tracker?.state})');
       if (mounted) {
         setState(() {
-          phoneStatus = const _UiMessage('Move cancelled: copy transfer did not complete.');
+          phoneStatus = _UiMessage(
+            'Move cancelled: copy transfer did not complete. All originals are kept on the phone. {error}',
+            {'error': tracker?.errorMessage ?? ''},
+          );
         });
       }
       return;
@@ -1180,6 +1229,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
     debugPrint('[ELIO_MOVE] Stage: BatchMoveStarting | Coordinator executing with ${receipts.length} receipt(s)');
     final moveResults = await coordinator.executeBatchMove(
       receipts: receipts,
+      sentItems: sentItems,
       actualPeerFingerprint: fingerprint ?? '',
       actualReceiverFingerprint: receiverPeer.fingerprint,
       trustedReceiverCertificatePem: receiverPeer.certificate,
@@ -1196,7 +1246,12 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
 
     if (mounted) {
       setState(() {
-        if (trashedCount == receipts.length) {
+        final rejection = coordinator.lastRejection;
+        if (rejection != null) {
+          phoneStatus = _UiMessage(moveRejectionTemplate(rejection), {
+            'name': coordinator.rejectedName ?? '',
+          });
+        } else if (trashedCount == receipts.length) {
           phoneStatus = _UiMessage(
             'Move completed: {count} item(s) moved to Android system Trash.',
             {'count': '$trashedCount'},
@@ -1207,8 +1262,6 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
             phoneStatus = const _UiMessage('Move cancelled: original retained.');
           } else if (err != null && err.contains('generation')) {
             phoneStatus = const _UiMessage('Move blocked: source identity changed.');
-          } else if (err != null && err.contains('signature')) {
-            phoneStatus = const _UiMessage('Move blocked: receipt verification failed.');
           } else if (err != null && err.isNotEmpty) {
             phoneStatus = _UiMessage('Move blocked: {reason}', {'reason': err});
           } else {
@@ -1319,7 +1372,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final desktop = !Platform.isAndroid;
+    final desktop = !Platform.isAndroid && widget.debugPhoneSelection == null;
     final narrow = MediaQuery.sizeOf(context).width < 520;
     final padding = narrow ? 16.0 : 24.0;
     final ownFingerprint = fingerprint;

@@ -11,6 +11,8 @@ import 'package:elio/core/transfers/android_companion_transfer.dart';
 import 'package:elio/core/transfers/network_transfer.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/move_expectations.dart';
+
 Future<List<int>> fixture(String name) =>
     File('test/fixtures/tls/$name').readAsBytes();
 
@@ -163,6 +165,16 @@ void main() {
 
         final moveResult = await coordinator.executeMove(
           receipt: receipt,
+          // What the phone itself sent, not values read back from the receipt.
+          sent: SentMoveItem(
+            moveOpId: moveOpId,
+            sourceUri: selectedItem.uri,
+            mediaId: selectedItem.mediaId,
+            name: selectedItem.name,
+            size: selectedItem.size,
+            generation: selectedItem.generation,
+            sha256: selectedItem.sha256,
+          ),
           actualPeerFingerprint: clientIdentity.ownFingerprint!,
           actualReceiverFingerprint: serverIdentity.ownFingerprint!,
           trustedReceiverCertificatePem: serverCertPem,
@@ -380,6 +392,7 @@ void main() {
       backend.currentSourceGeneration = 2;
       final outcome = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: clientIdentity.ownFingerprint!,
         actualReceiverFingerprint: serverIdentity.ownFingerprint!,
         trustedReceiverCertificatePem: serverCertPem,
@@ -424,6 +437,7 @@ void main() {
 
       final outcome = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: clientIdentity.ownFingerprint!,
         actualReceiverFingerprint: serverIdentity.ownFingerprint!,
         trustedReceiverCertificatePem: serverCertPem,
@@ -468,6 +482,7 @@ void main() {
 
       final outcome = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: clientIdentity.ownFingerprint!,
         actualReceiverFingerprint: serverIdentity.ownFingerprint!,
         trustedReceiverCertificatePem: serverCertPem,
@@ -535,6 +550,7 @@ void main() {
       // Coordinator succeeds because Android validates the RSA signature, not local disk path
       final result = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: clientIdentity.ownFingerprint!,
         actualReceiverFingerprint: serverIdentity.ownFingerprint!,
         trustedReceiverCertificatePem: serverCertPem,
@@ -555,6 +571,7 @@ void main() {
 
       final results = await coordinator.executeBatchMove(
         receipts: [],
+        sentItems: const [],
         actualPeerFingerprint: clientIdentity.ownFingerprint!,
         actualReceiverFingerprint: serverIdentity.ownFingerprint!,
         trustedReceiverCertificatePem: serverCertPem,
@@ -600,6 +617,7 @@ void main() {
 
       final result = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: clientIdentity.ownFingerprint!,
         actualReceiverFingerprint: serverIdentity.ownFingerprint!,
         trustedReceiverCertificatePem: serverCertPem,
@@ -650,6 +668,7 @@ void main() {
 
       final result = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: clientIdentity.ownFingerprint!,
         actualReceiverFingerprint: serverIdentity.ownFingerprint!,
         trustedReceiverCertificatePem: serverCertPem,
@@ -698,6 +717,7 @@ void main() {
 
       final result = await coordinator.executeMove(
         receipt: receipt,
+        sent: sentFor(receipt),
         actualPeerFingerprint: clientIdentity.ownFingerprint!,
         actualReceiverFingerprint: serverIdentity.ownFingerprint!,
         trustedReceiverCertificatePem: serverCertPem,
