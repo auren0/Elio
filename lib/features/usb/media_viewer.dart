@@ -1,0 +1,555 @@
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+
+import '../../core/usb/usb_media_provider.dart';
+import '../../core/usb/viewer_stage.dart';
+import '../../core/usb/heic_media.dart';
+import '../../core/usb/external_media_launcher.dart';
+import '../../core/usb/external_media_staging.dart';
+import 'external_heic_dialog.dart';
+import '../../core/settings/appearance_settings.dart';
+import '../../l10n/app_localizations.dart';
+
+@visibleForTesting
+Future<void> openVideoWithAutoplay({
+  required Future<void> Function() openPaused,
+  required Future<void> Function() play,
+  required bool Function() shouldPlay,
+}) async {
+  await openPaused();
+  if (shouldPlay()) await play();
+}
+
+class MediaViewer extends StatefulWidget {
+  const MediaViewer({
+    super.key,
+    required this.provider,
+    required this.device,
+    required this.items,
+    required this.initialIndex,
+    this.settings,
+    this.externalMediaLauncher,
+    this.externalStagingRoot,
+  });
+  final UsbMediaProvider provider;
+  final UsbDevice device;
+  final List<UsbMedia> items;
+  final int initialIndex;
+  final AppearanceSettings? settings;
+  final ExternalMediaLauncher? externalMediaLauncher;
+  final Directory? externalStagingRoot;
+  @override
+  State<MediaViewer> createState() => _MediaViewerState();
+}
+
+class _MediaViewerState extends State<MediaViewer> {
+  static const _window = MethodChannel('elio/viewer_window');
+  late int index = widget.initialIndex;
+  bool fullscreen = false;
+  void navigate(int delta) {
+    final next = index + delta;
+    if (next >= 0 && next < widget.items.length) setState(() => index = next);
+  }
+
+  Future<void> toggleFullscreen() async {
+    if (!Platform.isWindows) return;
+    try {
+      final next = !fullscreen;
+      await _window.invokeMethod<void>('fullscreen', next);
+      if (mounted) setState(() => fullscreen = next);
+    } on PlatformException catch (e) {
+      debugPrint('Fullscreen change failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(context.tr('Could not change fullscreen'))),
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    if (fullscreen && Platform.isWindows) {
+      unawaited(_window.invokeMethod<void>('fullscreen', false));
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.items[index];
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): () =>
+            Navigator.of(context).pop(),
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () => navigate(-1),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () => navigate(1),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          appBar: AppBar(
+            title: Text(item.name, overflow: TextOverflow.ellipsis),
+            actions: [
+              if (Platform.isWindows)
+                IconButton(
+                  tooltip: fullscreen
+                      ? context.tr('Exit fullscreen')
+                      : context.tr('Fullscreen'),
+                  onPressed: toggleFullscreen,
+                  icon: Icon(
+                    fullscreen
+                        ? FluentIcons.full_screen_minimize_24_regular
+                        : FluentIcons.full_screen_maximize_24_regular,
+                  ),
+                ),
+            ],
+          ),
+          body: Row(
+            children: [
+              IconButton(
+                tooltip: context.tr('Previous'),
+                onPressed: index > 0 ? () => navigate(-1) : null,
+                icon: const Icon(FluentIcons.chevron_left_24_regular),
+              ),
+              Expanded(
+                child: _ViewerItem(
+                  key: ValueKey(item.id),
+                  provider: widget.provider,
+                  device: widget.device,
+                  item: item,
+                  settings: widget.settings,
+                  externalMediaLauncher: widget.externalMediaLauncher,
+                  externalStagingRoot: widget.externalStagingRoot,
+                ),
+              ),
+              IconButton(
+                tooltip: context.tr('Next'),
+                onPressed: index + 1 < widget.items.length
+                    ? () => navigate(1)
+                    : null,
+                icon: const Icon(FluentIcons.chevron_right_24_regular),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ViewerItem extends StatefulWidget {
+  const _ViewerItem({
+    super.key,
+    required this.provider,
+    required this.device,
+    required this.item,
+    this.settings,
+    this.externalMediaLauncher,
+    this.externalStagingRoot,
+  });
+  final UsbMediaProvider provider;
+  final UsbDevice device;
+  final UsbMedia item;
+  final AppearanceSettings? settings;
+  final ExternalMediaLauncher? externalMediaLauncher;
+  final Directory? externalStagingRoot;
+  @override
+  State<_ViewerItem> createState() => _ViewerItemState();
+}
+
+class _ViewerItemState extends State<_ViewerItem> {
+  late final ViewerStage stage = ViewerStage(
+    widget.provider,
+    widget.device,
+    widget.item,
+  );
+  final transform = TransformationController();
+  final viewportKey = GlobalKey();
+  Size? viewportSize;
+  final subscriptions = <StreamSubscription<dynamic>>[];
+  File? file;
+  Player? player;
+  VideoController? video;
+  Object? error;
+  int copied = 0;
+  bool openingExternally = false;
+
+  Future<void> openExternally() async {
+    final original = file;
+    if (original == null || openingExternally) return;
+    setState(() => openingExternally = true);
+    try {
+      await showDialog<ExternalHeicOpenResult>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => ExternalHeicOpenDialog(
+          stager: ExternalMediaStager(
+            widget.provider,
+            widget.device,
+            widget.item,
+            root: widget.externalStagingRoot,
+            localOriginal: original,
+          ),
+          launcher:
+              widget.externalMediaLauncher ??
+              const WindowsExternalMediaLauncher(),
+          fileName: widget.item.name,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => openingExternally = false);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(load());
+  }
+
+  Future<void> load() async {
+    try {
+      final result = await stage.start(
+        onProgress: (bytes) {
+          if (mounted) setState(() => copied = bytes);
+        },
+      );
+      if (!mounted) return;
+      if (widget.item.video) {
+        MediaKit.ensureInitialized();
+        final current = player = Player();
+        video = VideoController(current);
+        await _applySavedVolume(current);
+        subscriptions.add(
+          current.stream.error.listen((message) {
+            debugPrint('Video playback failed: $message');
+            if (mounted) setState(() => error = message);
+          }),
+        );
+        for (final stream in [
+          current.stream.position,
+          current.stream.duration,
+          current.stream.playing,
+          current.stream.volume,
+          current.stream.buffering,
+        ]) {
+          subscriptions.add(
+            stream.listen((_) {
+              if (mounted) setState(() {});
+            }),
+          );
+        }
+        await openVideoWithAutoplay(
+          openPaused: () => current.open(Media(result.path), play: false),
+          play: current.play,
+          shouldPlay: () =>
+              mounted &&
+              identical(player, current) &&
+              (widget.settings?.autoplayVideos ?? false),
+        );
+      }
+      if (mounted) setState(() => file = result);
+    } catch (e) {
+      debugPrint('Media viewer failed: $e');
+      if (mounted) setState(() => error = e);
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final subscription in subscriptions) {
+      unawaited(subscription.cancel());
+    }
+    final current = player;
+    if (current == null) {
+      unawaited(stage.dispose());
+    } else {
+      unawaited(current.dispose().whenComplete(stage.dispose));
+    }
+    transform.dispose();
+    super.dispose();
+  }
+
+  double get _savedVolume {
+    final settings = widget.settings;
+    if (settings == null) return AppearanceSettings.defaultVideoVolume;
+    final volume = settings.videoMuted ? 0.0 : settings.videoVolume;
+    return volume.clamp(0.0, 100.0);
+  }
+
+  Future<void> _applySavedVolume(Player target) async {
+    final volume = _savedVolume;
+    if (volume != AppearanceSettings.defaultVideoVolume) {
+      await target.setVolume(volume);
+    }
+  }
+
+  void _setVolume(double value) {
+    final current = player;
+    if (current == null) return;
+    final clamped = value.clamp(0.0, 100.0);
+    unawaited(current.setVolume(clamped));
+    final settings = widget.settings;
+    if (settings == null) return;
+    unawaited(
+      settings.setVideoVolume(
+        clamped,
+        muted: clamped == 0,
+        preMuteVolume: clamped == 0 ? null : clamped,
+      ),
+    );
+  }
+
+  void _toggleMute() {
+    final current = player;
+    if (current == null) return;
+    if (current.state.volume > 0) {
+      _setVolume(0);
+      return;
+    }
+    final saved = widget.settings?.videoPreMuteVolume ??
+        AppearanceSettings.defaultVideoVolume;
+    _setVolume(saved > 0 ? saved : AppearanceSettings.defaultVideoVolume);
+  }
+
+  void zoom(double factor, {Offset? anchor}) {
+    final current = transform.value;
+    final oldScale = current.getMaxScaleOnAxis();
+    final scale = (oldScale * factor).clamp(1.0, 5.0);
+    if (scale <= 1.0) {
+      transform.value = Matrix4.identity();
+      return;
+    }
+    final size = viewportKey.currentContext?.size;
+    if (size == null) return;
+    final point = anchor ?? size.center(Offset.zero);
+    final ratio = scale / oldScale;
+    transform.value =
+        (Matrix4.identity()
+          ..translateByDouble(point.dx, point.dy, 0, 1)
+          ..scaleByDouble(ratio, ratio, 1, 1)
+          ..translateByDouble(-point.dx, -point.dy, 0, 1)) *
+        current;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (error != null) {
+      return Center(
+        child: Text(
+          context.tr(
+            error is UsbOriginalUnavailable
+                ? 'Original unavailable over USB. Unlock the phone and check that the original is downloaded, then try again.'
+                : 'Could not open media',
+          ),
+          textAlign: TextAlign.center,
+        ),
+      );
+    }
+    if (file == null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(),
+            const SizedBox(height: 16),
+            Text(
+              '${context.tr('Loading from phone')} (${(copied / 1048576).toStringAsFixed(1)} MiB)',
+            ),
+          ],
+        ),
+      );
+    }
+    if (!widget.item.video) {
+      return Column(
+        children: [
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final size = Size(constraints.maxWidth, constraints.maxHeight);
+                final oldSize = viewportSize;
+                viewportSize = size;
+                if (oldSize != null &&
+                    oldSize != size &&
+                    transform.value.getMaxScaleOnAxis() > 1) {
+                  final delta =
+                      (size.center(Offset.zero) - oldSize.center(Offset.zero)) *
+                      (1 - transform.value.getMaxScaleOnAxis());
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted && viewportSize == size) {
+                      transform.value =
+                          Matrix4.translationValues(delta.dx, delta.dy, 0) *
+                          transform.value;
+                    }
+                  });
+                }
+                return InteractiveViewer(
+                  key: viewportKey,
+                  transformationController: transform,
+                  minScale: 1,
+                  maxScale: 5,
+                  child: Center(
+                    child: Image.file(
+                      file!,
+                      fit: BoxFit.contain,
+                      cacheWidth: 4096,
+                      errorBuilder: (_, error, _) {
+                        debugPrint('Photo decode failed: $error');
+                        final heif = isHeicMedia(widget.item);
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              context.tr(
+                                heif && Platform.isWindows
+                                    ? 'Could not decode this HEIC photo. Check that Windows HEIF Image Extensions and HEVC Video Extensions are installed, and that the file is not damaged.'
+                                    : 'Could not decode photo',
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                            if (heif &&
+                                (Platform.isWindows ||
+                                    widget.externalMediaLauncher != null))
+                              Padding(
+                                padding: const EdgeInsets.only(top: 12),
+                                child: FilledButton.tonal(
+                                  onPressed: openingExternally
+                                      ? null
+                                      : openExternally,
+                                  child: Text(
+                                    context.tr('Open HEIC in an external app'),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              IconButton(
+                tooltip: context.tr('Zoom out'),
+                onPressed: () => zoom(1 / 1.25),
+                icon: const Icon(FluentIcons.zoom_out_24_regular),
+              ),
+              IconButton(
+                tooltip: context.tr('Zoom in'),
+                onPressed: () => zoom(1.25),
+                icon: const Icon(FluentIcons.zoom_in_24_regular),
+              ),
+              IconButton(
+                tooltip: context.tr('Fit to window'),
+                onPressed: () => transform.value = Matrix4.identity(),
+                icon: const Icon(FluentIcons.arrow_fit_24_regular),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+    final current = player!;
+    final state = current.state;
+    final duration = state.duration.inMilliseconds;
+    final position = math
+        .min(state.position.inMilliseconds, duration)
+        .toDouble();
+    return Column(
+      children: [
+        Expanded(
+          child: Video(controller: video!, controls: NoVideoControls),
+        ),
+        if (state.buffering) const LinearProgressIndicator(),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final volumeControls = Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: state.volume == 0
+                      ? context.tr('Unmute')
+                      : context.tr('Mute'),
+                  onPressed: _toggleMute,
+                  icon: Icon(
+                    state.volume == 0
+                        ? FluentIcons.speaker_mute_24_regular
+                        : FluentIcons.speaker_2_24_regular,
+                  ),
+                ),
+                SizedBox(
+                  width: 88,
+                  child: SliderTheme(
+                    data: SliderTheme.of(context)
+                        .copyWith(padding: EdgeInsets.zero),
+                    child: Slider(
+                      value: state.volume.clamp(0, 100),
+                      max: 100,
+                      onChanged: _setVolume,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+            );
+            final compact = constraints.maxWidth < 480;
+            return Column(
+              children: [
+                Row(
+                  children: [
+                    IconButton(
+                      tooltip: state.playing
+                          ? context.tr('Pause')
+                          : context.tr('Play'),
+                      onPressed: current.playOrPause,
+                      icon: Icon(
+                        state.playing
+                            ? FluentIcons.pause_24_regular
+                            : FluentIcons.play_24_regular,
+                      ),
+                    ),
+                    Text(formatUsbDuration(state.position)),
+                    Expanded(
+                      child: Slider(
+                        value: position.clamp(
+                          0,
+                          math.max(1, duration).toDouble(),
+                        ),
+                        max: math.max(1, duration).toDouble(),
+                        onChanged: duration > 0
+                            ? (value) => current.seek(
+                                Duration(milliseconds: value.round()),
+                              )
+                            : null,
+                      ),
+                    ),
+                    Text(formatUsbDuration(state.duration)),
+                    if (!compact) volumeControls,
+                  ],
+                ),
+                if (compact)
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: volumeControls,
+                  ),
+              ],
+            );
+          },
+        ),
+      ],
+    );
+  }
+}
