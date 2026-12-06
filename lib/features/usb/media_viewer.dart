@@ -28,6 +28,14 @@ Future<void> openVideoWithAutoplay({
   if (shouldPlay()) await play();
 }
 
+/// Lets viewer-level shortcuts reach the video that is currently open.
+@visibleForTesting
+class ViewerControls {
+  Object? owner;
+  VoidCallback? togglePlay;
+  void Function(double delta)? changeVolume;
+}
+
 class MediaViewer extends StatefulWidget {
   const MediaViewer({
     super.key,
@@ -39,10 +47,15 @@ class MediaViewer extends StatefulWidget {
     this.externalMediaLauncher,
     this.externalStagingRoot,
     this.previewFor,
+    this.controls,
   });
   final UsbMediaProvider provider;
   final UsbDevice device;
   final List<UsbMedia> items;
+
+  /// Test hook: the callbacks the open video registers for shortcuts.
+  @visibleForTesting
+  final ViewerControls? controls;
   final int initialIndex;
   final AppearanceSettings? settings;
   final ExternalMediaLauncher? externalMediaLauncher;
@@ -62,9 +75,12 @@ class _MediaViewerState extends State<MediaViewer> {
   /// copied when opened, so a neighbour never competes with the current item
   /// for the USB link for long.
   static const _prefetchLimit = 48 * 1024 * 1024;
+  static const _volumeStep = 5.0;
   late int index = widget.initialIndex;
   bool fullscreen = false;
   int _direction = 1;
+  late final _controls = widget.controls ?? ViewerControls();
+  final _focus = FocusNode();
   final _prefetched = <String, ViewerStage>{};
   ViewerStage? _handoff;
   int _prefetchRun = 0;
@@ -133,6 +149,7 @@ class _MediaViewerState extends State<MediaViewer> {
   @override
   void dispose() {
     _prefetchRun++;
+    _focus.dispose();
     for (final stage in _prefetched.values) {
       unawaited(stage.dispose());
     }
@@ -152,33 +169,46 @@ class _MediaViewerState extends State<MediaViewer> {
             Navigator.of(context).pop(),
         const SingleActivator(LogicalKeyboardKey.arrowLeft): () => navigate(-1),
         const SingleActivator(LogicalKeyboardKey.arrowRight): () => navigate(1),
+        const SingleActivator(LogicalKeyboardKey.space): () =>
+            _controls.togglePlay?.call(),
+        const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+            _controls.changeVolume?.call(_volumeStep),
+        const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+            _controls.changeVolume?.call(-_volumeStep),
       },
+      // Buttons and sliders below never take focus, so keys keep reaching
+      // this node after any click.
       child: Focus(
+        focusNode: _focus,
         autofocus: true,
         child: Scaffold(
           appBar: AppBar(
             title: Text(item.name, overflow: TextOverflow.ellipsis),
             actions: [
               if (Platform.isWindows)
-                IconButton(
-                  tooltip: fullscreen
-                      ? context.tr('Exit fullscreen')
-                      : context.tr('Fullscreen'),
-                  onPressed: toggleFullscreen,
-                  icon: Icon(
-                    fullscreen
-                        ? FluentIcons.full_screen_minimize_24_regular
-                        : FluentIcons.full_screen_maximize_24_regular,
+                ExcludeFocus(
+                  child: IconButton(
+                    tooltip: fullscreen
+                        ? context.tr('Exit fullscreen')
+                        : context.tr('Fullscreen'),
+                    onPressed: toggleFullscreen,
+                    icon: Icon(
+                      fullscreen
+                          ? FluentIcons.full_screen_minimize_24_regular
+                          : FluentIcons.full_screen_maximize_24_regular,
+                    ),
                   ),
                 ),
             ],
           ),
           body: Row(
             children: [
-              IconButton(
-                tooltip: context.tr('Previous'),
-                onPressed: index > 0 ? () => navigate(-1) : null,
-                icon: const Icon(FluentIcons.chevron_left_24_regular),
+              ExcludeFocus(
+                child: IconButton(
+                  tooltip: context.tr('Previous'),
+                  onPressed: index > 0 ? () => navigate(-1) : null,
+                  icon: const Icon(FluentIcons.chevron_left_24_regular),
+                ),
               ),
               Expanded(
                 child: _ViewerItem(
@@ -186,6 +216,7 @@ class _MediaViewerState extends State<MediaViewer> {
                   provider: widget.provider,
                   device: widget.device,
                   item: item,
+                  controls: _controls,
                   stage: _handoff,
                   previewFor: widget.previewFor,
                   onLoaded: () => unawaited(_prefetchNeighbours()),
@@ -194,12 +225,14 @@ class _MediaViewerState extends State<MediaViewer> {
                   externalStagingRoot: widget.externalStagingRoot,
                 ),
               ),
-              IconButton(
-                tooltip: context.tr('Next'),
-                onPressed: index + 1 < widget.items.length
-                    ? () => navigate(1)
-                    : null,
-                icon: const Icon(FluentIcons.chevron_right_24_regular),
+              ExcludeFocus(
+                child: IconButton(
+                  tooltip: context.tr('Next'),
+                  onPressed: index + 1 < widget.items.length
+                      ? () => navigate(1)
+                      : null,
+                  icon: const Icon(FluentIcons.chevron_right_24_regular),
+                ),
               ),
             ],
           ),
@@ -216,6 +249,7 @@ class _ViewerItem extends StatefulWidget {
     required this.device,
     required this.item,
     required this.onLoaded,
+    required this.controls,
     this.stage,
     this.previewFor,
     this.settings,
@@ -230,6 +264,7 @@ class _ViewerItem extends StatefulWidget {
   final ViewerStage? stage;
   final Future<Uint8List?> Function(UsbMedia item)? previewFor;
   final VoidCallback onLoaded;
+  final ViewerControls controls;
   final AppearanceSettings? settings;
   final ExternalMediaLauncher? externalMediaLauncher;
   final Directory? externalStagingRoot;
@@ -241,6 +276,16 @@ class _ViewerItemState extends State<_ViewerItem> {
   late final ViewerStage stage =
       widget.stage ?? ViewerStage(widget.provider, widget.device, widget.item);
   Uint8List? preview;
+
+  // Seek slider: while dragging, the thumb follows the finger and the player
+  // is only asked to seek every _seekInterval, then once more on release.
+  static const _seekInterval = 150;
+  final _seekClock = Stopwatch()..start();
+  double? _dragMs;
+
+  // Volume badge shown after the arrow keys change the level.
+  Timer? _volumeHide;
+  double? _badgeVolume;
   final transform = TransformationController();
   final viewportKey = GlobalKey();
   Size? viewportSize;
@@ -282,8 +327,45 @@ class _ViewerItemState extends State<_ViewerItem> {
   @override
   void initState() {
     super.initState();
+    if (widget.item.video) {
+      widget.controls
+        ..owner = this
+        ..togglePlay = () {
+          player?.playOrPause();
+        }
+        ..changeVolume = _changeVolume;
+    }
     unawaited(load());
     unawaited(_loadPreview());
+  }
+
+  void _changeVolume(double delta) {
+    final current = player;
+    if (current == null || !mounted) return;
+    final base = _badgeVolume ?? current.state.volume;
+    final target = (base + delta).clamp(0.0, 100.0);
+    _setVolume(target);
+    _volumeHide?.cancel();
+    setState(() => _badgeVolume = target);
+    _volumeHide = Timer(const Duration(milliseconds: 1200), () {
+      if (mounted) setState(() => _badgeVolume = null);
+    });
+  }
+
+  void _seekWhileDragging(Player current, double value) {
+    setState(() => _dragMs = value);
+    if (_seekClock.elapsedMilliseconds < _seekInterval) return;
+    _seekClock.reset();
+    unawaited(current.seek(Duration(milliseconds: value.round())));
+  }
+
+  Future<void> _finishSeek(Player current, double value) async {
+    setState(() => _dragMs = value);
+    try {
+      await current.seek(Duration(milliseconds: value.round()));
+    } finally {
+      if (mounted) setState(() => _dragMs = null);
+    }
   }
 
   Future<void> _loadPreview() async {
@@ -350,6 +432,13 @@ class _ViewerItemState extends State<_ViewerItem> {
 
   @override
   void dispose() {
+    _volumeHide?.cancel();
+    if (identical(widget.controls.owner, this)) {
+      widget.controls
+        ..owner = null
+        ..togglePlay = null
+        ..changeVolume = null;
+    }
     for (final subscription in subscriptions) {
       unawaited(subscription.cancel());
     }
@@ -575,83 +664,133 @@ class _ViewerItemState extends State<_ViewerItem> {
     return Column(
       children: [
         Expanded(
-          child: Video(controller: video!, controls: NoVideoControls),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              GestureDetector(
+                key: const ValueKey('video-surface'),
+                behavior: HitTestBehavior.opaque,
+                onTap: current.playOrPause,
+                child: Video(controller: video!, controls: NoVideoControls),
+              ),
+              if (_badgeVolume != null)
+                Positioned(
+                  top: 16,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: Card(
+                        key: const ValueKey('volume-indicator'),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '${context.tr('Volume')}: ${_badgeVolume!.round()}%',
+                              ),
+                              const SizedBox(height: 8),
+                              SizedBox(
+                                width: 140,
+                                child: LinearProgressIndicator(
+                                  value: _badgeVolume! / 100,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
         if (state.buffering) const LinearProgressIndicator(),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final volumeControls = Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: state.volume == 0
-                      ? context.tr('Unmute')
-                      : context.tr('Mute'),
-                  onPressed: _toggleMute,
-                  icon: Icon(
-                    state.volume == 0
-                        ? FluentIcons.speaker_mute_24_regular
-                        : FluentIcons.speaker_2_24_regular,
-                  ),
-                ),
-                SizedBox(
-                  width: 88,
-                  child: SliderTheme(
-                    data: SliderTheme.of(context)
-                        .copyWith(padding: EdgeInsets.zero),
-                    child: Slider(
-                      value: state.volume.clamp(0, 100),
-                      max: 100,
-                      onChanged: _setVolume,
+        ExcludeFocus(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final volumeControls = Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: state.volume == 0
+                        ? context.tr('Unmute')
+                        : context.tr('Mute'),
+                    onPressed: _toggleMute,
+                    icon: Icon(
+                      state.volume == 0
+                          ? FluentIcons.speaker_mute_24_regular
+                          : FluentIcons.speaker_2_24_regular,
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-              ],
-            );
-            final compact = constraints.maxWidth < 480;
-            return Column(
-              children: [
-                Row(
-                  children: [
-                    IconButton(
-                      tooltip: state.playing
-                          ? context.tr('Pause')
-                          : context.tr('Play'),
-                      onPressed: current.playOrPause,
-                      icon: Icon(
-                        state.playing
-                            ? FluentIcons.pause_24_regular
-                            : FluentIcons.play_24_regular,
-                      ),
-                    ),
-                    Text(formatUsbDuration(state.position)),
-                    Expanded(
+                  SizedBox(
+                    width: 88,
+                    child: SliderTheme(
+                      data: SliderTheme.of(context)
+                          .copyWith(padding: EdgeInsets.zero),
                       child: Slider(
-                        value: position.clamp(
-                          0,
-                          math.max(1, duration).toDouble(),
-                        ),
-                        max: math.max(1, duration).toDouble(),
-                        onChanged: duration > 0
-                            ? (value) => current.seek(
-                                Duration(milliseconds: value.round()),
-                              )
-                            : null,
+                        value: state.volume.clamp(0, 100),
+                        max: 100,
+                        onChanged: _setVolume,
                       ),
                     ),
-                    Text(formatUsbDuration(state.duration)),
-                    if (!compact) volumeControls,
-                  ],
-                ),
-                if (compact)
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: volumeControls,
                   ),
-              ],
-            );
-          },
+                  const SizedBox(width: 8),
+                ],
+              );
+              final compact = constraints.maxWidth < 480;
+              return Column(
+                children: [
+                  Row(
+                    children: [
+                      IconButton(
+                        tooltip: state.playing
+                            ? context.tr('Pause')
+                            : context.tr('Play'),
+                        onPressed: current.playOrPause,
+                        icon: Icon(
+                          state.playing
+                              ? FluentIcons.pause_24_regular
+                              : FluentIcons.play_24_regular,
+                        ),
+                      ),
+                      Text(
+                        formatUsbDuration(
+                          Duration(milliseconds: (_dragMs ?? position).round()),
+                        ),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          key: const ValueKey('seek-slider'),
+                          value: (_dragMs ?? position).clamp(
+                            0,
+                            math.max(1, duration).toDouble(),
+                          ),
+                          max: math.max(1, duration).toDouble(),
+                          onChanged: duration > 0
+                              ? (value) => _seekWhileDragging(current, value)
+                              : null,
+                          onChangeEnd: duration > 0
+                              ? (value) =>
+                                    unawaited(_finishSeek(current, value))
+                              : null,
+                        ),
+                      ),
+                      Text(formatUsbDuration(state.duration)),
+                      if (!compact) volumeControls,
+                    ],
+                  ),
+                  if (compact)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: volumeControls,
+                    ),
+                ],
+              );
+            },
+          ),
         ),
       ],
     );

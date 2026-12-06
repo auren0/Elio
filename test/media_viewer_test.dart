@@ -56,6 +56,51 @@ Future<void> _pumpUntil(WidgetTester tester, bool Function() done) async {
 }
 
 void main() {
+  testWidgets('space and arrow keys reach the video, left/right still page', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      var toggles = 0;
+      final volumes = <double>[];
+      final controls = ViewerControls()
+        ..togglePlay = (() => toggles++)
+        ..changeVolume = volumes.add;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaViewer(
+            provider: Provider(),
+            device: phone,
+            items: photos,
+            initialIndex: 0,
+            controls: controls,
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () => find.byType(InteractiveViewer).evaluate().isNotEmpty,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      expect(toggles, 1);
+      expect(volumes, [5.0, -5.0]);
+      expect(find.text('first.png'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(find.text('second.png'), findsOneWidget);
+      // Clicking a toolbar button must not steal the keys.
+      await tester.tap(find.byTooltip('Previous'));
+      await tester.pump();
+      expect(find.text('first.png'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(toggles, 2);
+      expect(find.text('second.png'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
   testWidgets('shows the gallery preview while the original is loading', (
     tester,
   ) async {
@@ -74,7 +119,8 @@ void main() {
       );
       await _pumpUntil(
         tester,
-        () => find.byKey(const ValueKey('viewer-preview')).evaluate().isNotEmpty,
+        () =>
+            find.byKey(const ValueKey('viewer-preview')).evaluate().isNotEmpty,
       );
       expect(find.byKey(const ValueKey('viewer-preview')), findsOneWidget);
       expect(find.byType(CircularProgressIndicator), findsOneWidget);

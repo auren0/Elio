@@ -386,6 +386,7 @@ const _ru = <String, String>{
   'Play': 'Воспроизвести',
   'Pause': 'Пауза',
   'Mute': 'Выключить звук',
+  'Volume': 'Громкость',
   'Unmute': 'Включить звук',
   'Nearby devices': 'Устройства рядом',
   'Discovery is not available yet': 'Поиск устройств пока недоступен',
