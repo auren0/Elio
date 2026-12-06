@@ -1,7 +1,7 @@
 #define MyAppName "Elio"
 #define MyAppPublisher "Elio"
 #define MyAppVersion "1.0.0"
-#define MyAppExeName "elio.exe"
+#define MyAppExeName "Elio.exe"
 
 [Setup]
 AppId={{EF3FBB66-8F34-4C3D-BD18-7E977F1D385F}

@@ -92,8 +92,8 @@ BEGIN
             VALUE "CompanyName", "Elio" "\0"
             VALUE "FileDescription", "Elio" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "elio" "\0"
-            VALUE "OriginalFilename", "elio.exe" "\0"
+            VALUE "InternalName", "Elio" "\0"
+            VALUE "OriginalFilename", "Elio.exe" "\0"
             VALUE "ProductName", "Elio" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
