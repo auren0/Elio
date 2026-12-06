@@ -304,5 +304,90 @@ void main() {
 
       expect(find.text('Медиафайлы не найдены.'), findsOneWidget);
     });
+
+    testWidgets('lists photos and videos together, newest first, and refreshes on events and resume', (tester) async {
+      var queries = 0;
+      final fresh = {
+        ...mockVideoItem,
+        'token': 'tok_video_new',
+        'mediaId': 303,
+        'name': 'VID_NEW.mp4',
+        'dateAdded': 1763599000,
+      };
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(testChannel, (call) async {
+        if (call.method == 'checkPermissions') {
+          return {'granted': true, 'partial': false};
+        }
+        if (call.method == 'queryMedia') {
+          queries++;
+          // Phone order: all photos first, then videos.
+          return queries == 1
+              ? [mockPhotoItem, mockVideoItem]
+              : [mockPhotoItem, mockVideoItem, fresh];
+        }
+        if (call.method == 'thumbnail') return kTransparentPng;
+        return null;
+      });
+      const events = MethodChannel('test/android_companion_events');
+      await tester.pumpWidget(
+        _wrap(AndroidMediaGalleryPicker(channel: testChannel, eventsChannel: events)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('All (2)'), findsOneWidget);
+      // Newest first even though the video came from the second list.
+      expect(
+        tester.getTopLeft(find.text('2:05')).dy,
+        lessThanOrEqualTo(tester.getTopLeft(find.byType(GridView)).dy + 400),
+      );
+
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+        events.name,
+        const StandardMethodCodec().encodeMethodCall(const MethodCall('mediaChanged')),
+        (_) {},
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      expect(queries, 2);
+      expect(find.text('All (3)'), findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      expect(queries, 3);
+    });
+
+    testWidgets('a refresh keeps the selection of media that is still there', (tester) async {
+      var queries = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(testChannel, (call) async {
+        if (call.method == 'checkPermissions') {
+          return {'granted': true, 'partial': false};
+        }
+        if (call.method == 'queryMedia') {
+          queries++;
+          return [mockPhotoItem, mockVideoItem];
+        }
+        if (call.method == 'thumbnail') return kTransparentPng;
+        return null;
+      });
+      await tester.pumpWidget(
+        _wrap(AndroidMediaGalleryPicker(
+          channel: testChannel,
+          eventsChannel: const MethodChannel('test/android_companion_events2'),
+        )),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('media-tile-tok_photo_1')));
+      await tester.pumpAndSettle();
+      expect(find.text('Selected: 1 / 100'), findsOneWidget);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      expect(queries, 2);
+      expect(find.text('Selected: 1 / 100'), findsOneWidget);
+    });
   });
 }

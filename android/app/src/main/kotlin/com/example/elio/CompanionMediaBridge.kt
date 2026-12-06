@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
@@ -70,7 +71,21 @@ class CompanionMediaBridge(private val activity: MainActivity, messenger: Binary
     private var pending: MethodChannel.Result? = null
     private val maxItemBytes = 4L * 1024 * 1024 * 1024
 
+    // New photos and videos tell the open picker to reload. Bursts (a video
+    // flips IS_PENDING and gets thumbnails) are merged into one event.
+    private val events = MethodChannel(messenger, "elio/android_companion_events")
+    private val notifyChanged = Runnable { events.invokeMethod("mediaChanged", null) }
+    private val mediaObserver = object : ContentObserver(main) {
+        override fun onChange(selfChange: Boolean) {
+            main.removeCallbacks(notifyChanged)
+            main.postDelayed(notifyChanged, 500)
+        }
+    }
+
     init {
+        for (collection in listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)) {
+            activity.contentResolver.registerContentObserver(collection, true, mediaObserver)
+        }
         activity.cacheDir.listFiles()?.filter { it.name.startsWith("elio-stage-") }?.forEach { it.delete() }
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -285,6 +300,9 @@ class CompanionMediaBridge(private val activity: MainActivity, messenger: Binary
             MediaStore.MediaColumns.DATE_ADDED,
             MediaStore.MediaColumns.DURATION,
         )
+        // A reload keeps the token of media it already knows (same file, same
+        // generation) so selections and cached thumbnails stay valid.
+        val known = available.values.toList().associateBy { "${it.volume}:${it.mediaId}:${it.generation}" }
         val result = mutableListOf<Item>()
         for (collection in listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)) {
             val args = Bundle().apply {
@@ -306,8 +324,10 @@ class CompanionMediaBridge(private val activity: MainActivity, messenger: Binary
                         val duration = if (!cursor.isNull(6)) cursor.getLong(6) else 0L
                         if (size <= 0 || size > maxItemBytes ||
                             !(mime.startsWith("image/") || mime.startsWith("video/"))) continue
-                        result.add(Item(id(), session, ContentUris.withAppendedId(collection, mediaId),
-                            volume, mediaId, cursor.getLong(4), version, name, mime, size, expires,
+                        val generation = cursor.getLong(4)
+                        val token = known["$volume:$mediaId:$generation"]?.token ?: id()
+                        result.add(Item(token, session, ContentUris.withAppendedId(collection, mediaId),
+                            volume, mediaId, generation, version, name, mime, size, expires,
                             dateAdded, duration))
                     }
                 }
@@ -538,6 +558,8 @@ class CompanionMediaBridge(private val activity: MainActivity, messenger: Binary
         s.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
 
     fun close() {
+        main.removeCallbacks(notifyChanged)
+        activity.contentResolver.unregisterContentObserver(mediaObserver)
         cancelled.set(true)
         pending?.error("CANCELLED", "Companion closed", null)
         staged.values.forEach { it.delete() }

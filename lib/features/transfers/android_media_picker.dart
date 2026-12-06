@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -89,7 +90,8 @@ class AndroidMediaItem {
 
 class CompanionThumbnailManager {
   CompanionThumbnailManager._();
-  static final CompanionThumbnailManager instance = CompanionThumbnailManager._();
+  static final CompanionThumbnailManager instance =
+      CompanionThumbnailManager._();
 
   final Map<String, Uint8List> _cache = {};
   final Map<String, Future<Uint8List?>> _inflight = {};
@@ -150,19 +152,25 @@ class AndroidMediaGalleryPicker extends StatefulWidget {
   const AndroidMediaGalleryPicker({
     super.key,
     this.channel = const MethodChannel('elio/android_companion'),
+    this.eventsChannel = const MethodChannel('elio/android_companion_events'),
     this.initialSelectedTokens = const [],
     this.maxSelection = 100,
   });
 
   final MethodChannel channel;
+
+  /// Native -> Dart: `mediaChanged` when MediaStore reports new media.
+  final MethodChannel eventsChannel;
   final List<String> initialSelectedTokens;
   final int maxSelection;
 
   @override
-  State<AndroidMediaGalleryPicker> createState() => _AndroidMediaGalleryPickerState();
+  State<AndroidMediaGalleryPicker> createState() =>
+      _AndroidMediaGalleryPickerState();
 }
 
-class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
+class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker>
+    with WidgetsBindingObserver {
   final List<AndroidMediaItem> _allItems = [];
   final List<String> _selectedTokens = [];
   MediaFilter _filter = MediaFilter.all;
@@ -171,26 +179,75 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
   bool _isPartialAccess = false;
   bool _confirming = false;
 
+  Timer? _refreshTimer;
+  bool _reloading = false;
+  bool _reloadQueued = false;
+
   @override
   void initState() {
     super.initState();
     _selectedTokens.addAll(widget.initialSelectedTokens);
+    WidgetsBinding.instance.addObserver(this);
+    widget.eventsChannel.setMethodCallHandler((call) async {
+      if (call.method == 'mediaChanged') _scheduleRefresh();
+    });
     _loadMedia();
   }
 
-  Future<void> _loadMedia() async {
-    setState(() {
-      _loading = true;
-      _errorMessage = null;
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.eventsChannel.setMethodCallHandler(null);
+    _refreshTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleRefresh();
+  }
+
+  /// Reloads quietly (no spinner, selection kept); merges bursts of changes.
+  void _scheduleRefresh() {
+    _refreshTimer?.cancel();
+    _refreshTimer = Timer(const Duration(milliseconds: 250), () async {
+      if (!mounted || _confirming) return;
+      if (_loading || _reloading) {
+        _reloadQueued = true;
+        return;
+      }
+      _reloading = true;
+      try {
+        await _loadMedia(silent: true);
+      } finally {
+        _reloading = false;
+        if (_reloadQueued && mounted) {
+          _reloadQueued = false;
+          _scheduleRefresh();
+        }
+      }
     });
+  }
+
+  Future<void> _loadMedia({bool silent = false}) async {
+    if (!silent) {
+      setState(() {
+        _loading = true;
+        _errorMessage = null;
+      });
+    }
 
     try {
-      final permStatus = await widget.channel.invokeMapMethod<String, dynamic>('checkPermissions');
+      final permStatus = await widget.channel.invokeMapMethod<String, dynamic>(
+        'checkPermissions',
+      );
       final granted = permStatus?['granted'] == true;
       _isPartialAccess = permStatus?['partial'] == true;
 
       if (!granted) {
-        final req = await widget.channel.invokeMapMethod<String, dynamic>('requestPermissions');
+        final req = await widget.channel.invokeMapMethod<String, dynamic>(
+          'requestPermissions',
+        );
         final reqGranted = req?['granted'] == true;
         _isPartialAccess = req?['partial'] == true;
         if (!reqGranted) {
@@ -204,12 +261,19 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
         }
       }
 
-      final rawData = await widget.channel.invokeListMethod<Map<dynamic, dynamic>>('queryMedia');
+      final rawData = await widget.channel
+          .invokeListMethod<Map<dynamic, dynamic>>('queryMedia');
       if (rawData != null && mounted) {
         _allItems.clear();
         for (final itemMap in rawData) {
           _allItems.add(AndroidMediaItem.fromMap(itemMap));
         }
+        // The phone returns photos and videos as two lists; show them as one,
+        // newest first, so a fresh video is not buried under 500 photos.
+        _allItems.sort((a, b) {
+          final byDate = b.dateAdded.compareTo(a.dateAdded);
+          return byDate != 0 ? byDate : b.mediaId.compareTo(a.mediaId);
+        });
         // Retain only selected tokens that still exist
         final validTokens = _allItems.map((e) => e.token).toSet();
         _selectedTokens.removeWhere((t) => !validTokens.contains(t));
@@ -220,7 +284,8 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
         });
       }
     } catch (error) {
-      if (mounted) {
+      // A failed quiet refresh keeps what is already on screen.
+      if (mounted && !(silent && _allItems.isNotEmpty)) {
         setState(() {
           _loading = false;
           _errorMessage = error.toString();
@@ -252,7 +317,9 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                context.trf('Maximum of {max} items reached', {'max': '${widget.maxSelection}'}),
+                context.trf('Maximum of {max} items reached', {
+                  'max': '${widget.maxSelection}',
+                }),
               ),
               duration: const Duration(seconds: 2),
             ),
@@ -281,10 +348,10 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
     setState(() => _confirming = true);
 
     try {
-      final confirmed = await widget.channel.invokeListMethod<Map<dynamic, dynamic>>(
-        'confirmSelection',
-        {'tokens': _selectedTokens},
-      );
+      final confirmed = await widget.channel
+          .invokeListMethod<Map<dynamic, dynamic>>('confirmSelection', {
+            'tokens': _selectedTokens,
+          });
       if (confirmed != null && mounted) {
         final result = confirmed
             .map((item) => item.map((k, v) => MapEntry(k.toString(), v)))
@@ -293,9 +360,8 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
       }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(error.toString())),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.toString())));
       }
     } finally {
       if (mounted) setState(() => _confirming = false);
@@ -337,7 +403,10 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
         children: [
           // Filter Tabs
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 8.0),
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12.0,
+              vertical: 8.0,
+            ),
             child: Row(
               children: [
                 _buildFilterChip(
@@ -370,13 +439,17 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
               leading: const Icon(FluentIcons.image_multiple_24_regular),
               content: Text(
-                context.tr('Showing photos allowed by system. Tap to select more.'),
+                context.tr(
+                  'Showing photos allowed by system. Tap to select more.',
+                ),
                 style: theme.textTheme.bodySmall,
               ),
               actions: [
                 TextButton(
                   onPressed: () async {
-                    await widget.channel.invokeMethod<void>('requestPermissions');
+                    await widget.channel.invokeMethod<void>(
+                      'requestPermissions',
+                    );
                     _loadMedia();
                   },
                   child: Text(context.tr('Manage')),
@@ -385,9 +458,7 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
             ),
 
           // Main gallery grid or status
-          Expanded(
-            child: _buildContent(crossAxisCount, theme),
-          ),
+          Expanded(child: _buildContent(crossAxisCount, theme)),
 
           // Bottom Confirmation Bar
           _buildBottomBar(theme),
@@ -431,10 +502,16 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(FluentIcons.lock_closed_24_regular, size: 56, color: theme.colorScheme.error),
+              Icon(
+                FluentIcons.lock_closed_24_regular,
+                size: 56,
+                color: theme.colorScheme.error,
+              ),
               const SizedBox(height: 16),
               Text(
-                context.tr('Media access is required to choose photos and videos.'),
+                context.tr(
+                  'Media access is required to choose photos and videos.',
+                ),
                 textAlign: TextAlign.center,
                 style: theme.textTheme.titleMedium,
               ),
@@ -461,7 +538,11 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(FluentIcons.image_multiple_24_regular, size: 56, color: theme.colorScheme.outline),
+            Icon(
+              FluentIcons.image_multiple_24_regular,
+              size: 56,
+              color: theme.colorScheme.outline,
+            ),
             const SizedBox(height: 16),
             Text(message, style: theme.textTheme.bodyLarge),
           ],
@@ -482,7 +563,9 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
       itemBuilder: (context, index) {
         final item = items[index];
         final isSelected = _selectedTokens.contains(item.token);
-        final selectionIndex = isSelected ? _selectedTokens.indexOf(item.token) + 1 : 0;
+        final selectionIndex = isSelected
+            ? _selectedTokens.indexOf(item.token) + 1
+            : 0;
 
         return _MediaGridTile(
           key: ValueKey('media-tile-${item.token}'),
@@ -502,7 +585,9 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
       padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
       decoration: BoxDecoration(
         color: theme.colorScheme.surface,
-        border: Border(top: BorderSide(color: theme.dividerColor.withValues(alpha: 0.3))),
+        border: Border(
+          top: BorderSide(color: theme.dividerColor.withValues(alpha: 0.3)),
+        ),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: 0.05),
@@ -519,22 +604,31 @@ class _AndroidMediaGalleryPickerState extends State<AndroidMediaGalleryPicker> {
               child: Text(
                 _selectedTokens.isEmpty
                     ? context.tr('Select media items')
-                    : context.trf('Selected: {count}', {'count': '${_selectedTokens.length}'}),
+                    : context.trf('Selected: {count}', {
+                        'count': '${_selectedTokens.length}',
+                      }),
                 style: theme.textTheme.titleMedium,
               ),
             ),
             FilledButton.icon(
               key: const ValueKey('confirm-selection-button'),
-              onPressed: _selectedTokens.isNotEmpty && !_confirming ? _confirmSelection : null,
+              onPressed: _selectedTokens.isNotEmpty && !_confirming
+                  ? _confirmSelection
+                  : null,
               icon: _confirming
                   ? const SizedBox(
                       width: 18,
                       height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
                     )
                   : const Icon(FluentIcons.checkmark_24_regular),
               label: Text(
-                context.trf('Select ({count})', {'count': '${_selectedTokens.length}'}),
+                context.trf('Select ({count})', {
+                  'count': '${_selectedTokens.length}',
+                }),
               ),
             ),
           ],
@@ -573,14 +667,21 @@ class _MediaGridTile extends StatelessWidget {
         fit: StackFit.expand,
         children: [
           // Thumbnail image
-          _ThumbnailImage(channel: channel, token: item.token, isVideo: item.isVideo),
+          _ThumbnailImage(
+            channel: channel,
+            token: item.token,
+            isVideo: item.isVideo,
+          ),
 
           // Selected overlay tint
           if (isSelected)
             Container(
               decoration: BoxDecoration(
                 color: theme.colorScheme.primary.withValues(alpha: 0.25),
-                border: Border.all(color: theme.colorScheme.primary, width: 3.0),
+                border: Border.all(
+                  color: theme.colorScheme.primary,
+                  width: 3.0,
+                ),
               ),
             ),
 
@@ -625,7 +726,11 @@ class _MediaGridTile extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(FluentIcons.play_24_filled, size: 12, color: Colors.white),
+                    const Icon(
+                      FluentIcons.play_24_filled,
+                      size: 12,
+                      color: Colors.white,
+                    ),
                     const SizedBox(width: 2),
                     Text(
                       item.formattedDuration,
@@ -736,7 +841,9 @@ class _ThumbnailImageState extends State<_ThumbnailImage> {
       color: Theme.of(context).colorScheme.surfaceContainerHighest,
       child: Center(
         child: Icon(
-          widget.isVideo ? FluentIcons.video_24_regular : FluentIcons.image_24_regular,
+          widget.isVideo
+              ? FluentIcons.video_24_regular
+              : FluentIcons.image_24_regular,
           color: Theme.of(context).colorScheme.outline,
           size: 28,
         ),
@@ -749,7 +856,9 @@ class _ThumbnailImageState extends State<_ThumbnailImage> {
       color: Colors.black12,
       child: Center(
         child: Icon(
-          widget.isVideo ? FluentIcons.video_24_filled : FluentIcons.image_24_filled,
+          widget.isVideo
+              ? FluentIcons.video_24_filled
+              : FluentIcons.image_24_filled,
           color: Colors.black38,
           size: 28,
         ),
@@ -773,7 +882,8 @@ class AndroidMediaPreviewDialog extends StatefulWidget {
   final VoidCallback onToggleSelection;
 
   @override
-  State<AndroidMediaPreviewDialog> createState() => _AndroidMediaPreviewDialogState();
+  State<AndroidMediaPreviewDialog> createState() =>
+      _AndroidMediaPreviewDialogState();
 }
 
 class _AndroidMediaPreviewDialogState extends State<AndroidMediaPreviewDialog> {
@@ -826,21 +936,29 @@ class _AndroidMediaPreviewDialogState extends State<AndroidMediaPreviewDialog> {
                         fit: BoxFit.contain,
                         errorBuilder: (context, error, stackTrace) => Center(
                           child: Icon(
-                            widget.item.isVideo ? FluentIcons.video_24_filled : FluentIcons.image_24_filled,
+                            widget.item.isVideo
+                                ? FluentIcons.video_24_filled
+                                : FluentIcons.image_24_filled,
                             size: 64,
                             color: Colors.white54,
                           ),
                         ),
                       )
                     : (_loading
-                        ? const Center(child: CircularProgressIndicator(color: Colors.white))
-                        : Center(
-                            child: Icon(
-                              widget.item.isVideo ? FluentIcons.video_24_filled : FluentIcons.image_24_filled,
-                              size: 64,
-                              color: Colors.white54,
-                            ),
-                          )),
+                          ? const Center(
+                              child: CircularProgressIndicator(
+                                color: Colors.white,
+                              ),
+                            )
+                          : Center(
+                              child: Icon(
+                                widget.item.isVideo
+                                    ? FluentIcons.video_24_filled
+                                    : FluentIcons.image_24_filled,
+                                size: 64,
+                                color: Colors.white54,
+                              ),
+                            )),
               ),
             ),
 
@@ -852,7 +970,9 @@ class _AndroidMediaPreviewDialogState extends State<AndroidMediaPreviewDialog> {
                 children: [
                   Text(
                     widget.item.name,
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -862,16 +982,23 @@ class _AndroidMediaPreviewDialogState extends State<AndroidMediaPreviewDialog> {
                     runSpacing: 4,
                     children: [
                       Text(
-                        context.trf('Size: {size}', {'size': widget.item.formattedSize}),
+                        context.trf('Size: {size}', {
+                          'size': widget.item.formattedSize,
+                        }),
                         style: theme.textTheme.bodySmall,
                       ),
                       Text(
-                        context.trf('Type: {type}', {'type': widget.item.mimeType}),
+                        context.trf('Type: {type}', {
+                          'type': widget.item.mimeType,
+                        }),
                         style: theme.textTheme.bodySmall,
                       ),
-                      if (widget.item.isVideo && widget.item.formattedDuration.isNotEmpty)
+                      if (widget.item.isVideo &&
+                          widget.item.formattedDuration.isNotEmpty)
                         Text(
-                          context.trf('Duration: {duration}', {'duration': widget.item.formattedDuration}),
+                          context.trf('Duration: {duration}', {
+                            'duration': widget.item.formattedDuration,
+                          }),
                           style: theme.textTheme.bodySmall,
                         ),
                     ],
@@ -889,7 +1016,11 @@ class _AndroidMediaPreviewDialogState extends State<AndroidMediaPreviewDialog> {
                           widget.onToggleSelection();
                           setState(() => _selected = !_selected);
                         },
-                        icon: Icon(_selected ? FluentIcons.checkmark_circle_24_filled : FluentIcons.circle_24_regular),
+                        icon: Icon(
+                          _selected
+                              ? FluentIcons.checkmark_circle_24_filled
+                              : FluentIcons.circle_24_regular,
+                        ),
                         label: Text(
                           _selected
                               ? context.tr('Deselect item')
