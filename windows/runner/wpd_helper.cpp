@@ -327,6 +327,12 @@ static std::string DateJson(IPortableDeviceValues* values, REFPROPERTYKEY key) {
   return valid ? std::string("\"") + text + "\"" : "null";
 }
 
+static std::wstring TrimmedName(const std::wstring& name) {
+  const auto first = name.find_first_not_of(L" \t\r\n");
+  if (first == std::wstring::npos) return L"";
+  return name.substr(first, name.find_last_not_of(L" \t\r\n") - first + 1);
+}
+
 static HRESULT Enumerate(IPortableDeviceContent* content) {
   ComPtr<IPortableDeviceProperties> properties;
   HRESULT hr = content->Properties(&properties);
@@ -345,7 +351,23 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
   keys->Add(WPD_OBJECT_PERSISTENT_UNIQUE_ID);
   keys->Add(WPD_OBJECT_FORMAT);
   keys->Add(WPD_OBJECT_ISHIDDEN);
-  struct Folder { std::wstring id; std::string ancestors; };
+  // `service` marks app-internal storage (dot-folders, Android/data). Those
+  // folders are still scanned, but last, so user media arrives first.
+  struct Folder {
+    std::wstring id;
+    std::string ancestors;
+    unsigned chain = 0;
+    bool android = false;
+    bool service = false;
+  };
+  auto child_of = [](const Folder& parent, const std::wstring& id, const std::wstring& raw_name) {
+    const std::wstring name = TrimmedName(raw_name);
+    Folder child{id, "", parent.chain + 1, false, parent.service};
+    child.android = parent.chain == 1 && _wcsicmp(name.c_str(), L"android") == 0;
+    child.service = parent.service || (!name.empty() && name[0] == L'.') ||
+        (parent.android && _wcsicmp(name.c_str(), L"data") == 0);
+    return child;
+  };
   unsigned int unavailable = 0, folders = 0, photos = 0, videos = 0;
   std::unordered_set<std::wstring> emitted;
   std::unordered_set<std::wstring> enumerated, classified;
@@ -445,7 +467,8 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
           state(property_error);
           report(object_id, property_error, "properties");
           // Unknown metadata must not hide an entire storage/folder subtree.
-          pending.push_back({object_id, folder.ancestors});
+          Folder retry{object_id, folder.ancestors, folder.chain, false, folder.service};
+          pending.push_back(std::move(retry));
           return false;
         }
         GUID type = GUID_NULL;
@@ -464,7 +487,9 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
         if (kind == MediaObjectKind::container) {
           ++containers;
           const std::string part = "{\"id\":" + Json(id) + ",\"name\":" + Json(name.empty() ? L"Unnamed folder" : name) + "}";
-          pending.push_back({id, folder.ancestors.empty() ? part : folder.ancestors + "," + part});
+          Folder next = child_of(folder, object_id, name);
+          next.ancestors = folder.ancestors.empty() ? part : folder.ancestors + "," + part;
+          pending.push_back(std::move(next));
         } else if (kind == MediaObjectKind::photo || kind == MediaObjectKind::video) {
           if (!emitted.insert(object_id).second) return true;
           if (name.empty()) name = L"Unnamed media";
@@ -491,7 +516,9 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
           ++unclassified;
           report(object_id, E_NOTIMPL, "classification");
           const std::string part = "{\"id\":" + Json(id) + ",\"name\":" + Json(name.empty() ? L"Unnamed folder" : name) + "}";
-          pending.push_back({id, folder.ancestors.empty() ? part : folder.ancestors + "," + part});
+          Folder next = child_of(folder, object_id, name);
+          next.ancestors = folder.ancestors.empty() ? part : folder.ancestors + "," + part;
+          pending.push_back(std::move(next));
         } else {
           ++non_media;
           if (name.size() >= 4 && _wcsicmp(name.c_str() + name.size() - 4, L".aae") == 0) ++excluded_sidecars;
@@ -504,7 +531,7 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
       report(parent, FAILED(folder_error) ? folder_error : HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "enumeration");
     }
     progress("scanProgress");
-  }, [&]() { return !disconnected; });
+  }, [&]() { return !disconnected; }, [](const Folder& folder) { return folder.service; });
   progress(unavailable || disconnected ? "scanIncomplete" : "scanCompleted");
   if (unavailable || disconnected) {
     std::fprintf(stderr, "%u device folders or files became unavailable while scanning. Reload to retry them.\n", unavailable);

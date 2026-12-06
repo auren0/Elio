@@ -138,6 +138,20 @@ int main() {
     pending.push_back({L"next", 1});
   }, [&]() { return folders == 0; });
   if (folders != 1) return 9;
+  // Deferred (service) folders are visited last, but all of them are visited.
+  std::vector<std::wstring> order;
+  struct Node { std::wstring id; bool service; };
+  TraverseDeviceFolders(Node{L"root", false}, [&](const Node& node, auto& pending) {
+    order.push_back(node.id);
+    if (node.id == L"root") {
+      pending.push_back({L"dcim", false});
+      pending.push_back({L".thumbs", true});
+      pending.push_back({L"pictures", false});
+      pending.push_back({L"data", true});
+    }
+  }, [] { return true; }, [](const Node& node) { return node.service; });
+  const std::vector<std::wstring> expected = {L"root", L"pictures", L"dcim", L"data", L".thumbs"};
+  if (order != expected) return 10;
   std::puts("Media enumeration tests passed");
   return 0;
 }

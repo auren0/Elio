@@ -11,16 +11,29 @@ struct EnumerationBatch {
 };
 
 // Iterative traversal handles every storage root without a recursion limit.
-template <class Folder, class Visit, class Active>
-void TraverseDeviceFolders(Folder root, Visit visit, Active active) {
+// Folders for which `defer` is true are visited only after every other pending
+// folder, so user media is reported before app-internal storage. Order never
+// changes which folders are visited, only when.
+template <class Folder, class Visit, class Active, class Defer>
+void TraverseDeviceFolders(Folder root, Visit visit, Active active, Defer defer) {
   std::vector<Folder> pending = {std::move(root)};
   std::unordered_set<std::wstring> visited;
   while (!pending.empty() && active()) {
-    Folder folder = std::move(pending.back());
-    pending.pop_back();
+    size_t index = pending.size() - 1;
+    for (size_t i = pending.size(); i-- > 0;) {
+      if (!defer(pending[i])) { index = i; break; }
+    }
+    Folder folder = std::move(pending[index]);
+    pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(index));
     if (!visited.insert(folder.id).second) continue;
     visit(folder, pending);
   }
+}
+
+template <class Folder, class Visit, class Active>
+void TraverseDeviceFolders(Folder root, Visit visit, Active active) {
+  TraverseDeviceFolders(std::move(root), std::move(visit), std::move(active),
+                        [](const Folder&) { return false; });
 }
 
 template <class Open, class Next, class Consume, class Backoff>
