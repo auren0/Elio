@@ -1141,7 +1141,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
           children: [
             Icon(FluentIcons.warning_24_regular, color: Colors.amber.shade800),
             const SizedBox(width: 8),
-            const Text('Developer Move Test'),
+            const Expanded(child: Text('Developer Move Test')),
           ],
         ),
         content: Column(

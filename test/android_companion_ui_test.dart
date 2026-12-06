@@ -654,4 +654,41 @@ void main() {
       expect(find.byKey(const ValueKey('phone-test-move')), findsNothing);
     });
   });
+
+  testWidgets('Move confirmation dialog title fits a ~285 px wide dialog', (
+    tester,
+  ) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('elio/android_companion'),
+      (call) async => null,
+    );
+    AndroidMoveTestGate.setTestMode(true);
+    addTearDown(() => AndroidMoveTestGate.setTestMode(false));
+    // 365 px minus the dialog's 2 x 40 px inset leaves a 285 px dialog.
+    tester.view.physicalSize = const Size(365, 6000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AndroidCompanionScreen(
+          initialAddresses: const [_loopback],
+          debugIdentity: own,
+          initialPeers: const [],
+          debugPhoneSelection: const [
+            {'token': 't0', 'name': 'p0.jpg', 'uri': 'u0', 'size': 1},
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final button = find.byKey(const ValueKey('phone-test-move'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('confirm-dev-move-test-btn')),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
 }
