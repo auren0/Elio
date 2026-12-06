@@ -103,6 +103,39 @@ void main() {
     expect(entries.length, 1);
     expect(entries.single.captureMetadataScreenshot, isTrue);
   });
+  test('probes run in parallel but results keep scan order', () async {
+    final rows = [
+      for (var i = 0; i < 10; i++)
+        {...png, 'id': 'p$i', 'persistentId': 'u$i', 'name': 'IMG_$i.PNG'},
+    ];
+    var running = 0, peak = 0;
+    final entries = await decodeUsbMediaScan(
+      enrichAppleScreenshotRecords(
+        Stream.fromIterable([
+          ...rows,
+          {...end, 'photos': 10},
+        ]),
+        (row) {
+          // Earlier items finish later, so order only holds if it is enforced.
+          final index = int.parse((row['id'] as String).substring(1));
+          return Stream.fromFuture(() async {
+            running++;
+            if (running > peak) peak = running;
+            await Future<void>.delayed(
+              Duration(milliseconds: (10 - index) * 5),
+            );
+            running--;
+            return <String, dynamic>{
+              'pngMetadataChecked': true,
+              'pngExifHex': '',
+            };
+          }());
+        },
+      ),
+    ).toList();
+    expect(entries.map((e) => e.id), [for (var i = 0; i < 10; i++) 'p$i']);
+    expect(peak, applePngProbeParallelism);
+  });
   test(
     'metadata errors retain the normal photo and enumeration completion',
     () async {
@@ -175,9 +208,9 @@ void main() {
     () async {
       var calls = 0;
       final rows = [
-        for (var i = 0; i < 3; i++)
+        for (var i = 0; i < 12; i++)
           {...png, 'id': 'p$i', 'persistentId': 'puid$i'},
-        {...end, 'photos': 3},
+        {...end, 'photos': 12},
       ];
       final entries = await decodeUsbMediaScan(
         enrichAppleScreenshotRecords(Stream.fromIterable(rows), (_) {
@@ -185,8 +218,10 @@ void main() {
           return Stream.error(StateError('transport unavailable'));
         }),
       ).toList();
-      expect(calls, 2);
-      expect(entries.length, 3);
+      // Probes already running when the failures show up cannot be recalled;
+      // everything queued behind them is skipped.
+      expect(calls, applePngProbeParallelism);
+      expect(entries.length, 12);
     },
   );
   test(

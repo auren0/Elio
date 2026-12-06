@@ -101,6 +101,13 @@ class OpenScanProvider extends GalleryProvider {
   }
 }
 
+class OpenAppleScanProvider extends OpenScanProvider {
+  OpenAppleScanProvider(super.entries, this.apple);
+  final UsbDevice apple;
+  @override
+  Future<List<UsbDevice>> devices() async => [apple];
+}
+
 class FlakyThumbnailProvider extends GalleryProvider {
   FlakyThumbnailProvider(super.entries);
   int failures = 1;
@@ -375,6 +382,38 @@ void main() {
       expect(provider.finish.isCompleted, isFalse);
       expect(provider.thumbnails, greaterThan(0));
       provider.finish.complete();
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+  testWidgets('iPhone previews wait for the scan, Android ones do not', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      const iphone = UsbDevice(
+        id: 'iphone-device',
+        name: 'iPhone',
+        manufacturer: 'Apple',
+      );
+      final provider = OpenAppleScanProvider(sample, iphone);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: UsbImportScreen(provider: provider)),
+        ),
+      );
+      await waitFor(tester, find.text('cam.jpg'));
+      for (var i = 0; i < 15; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await tester.pump();
+      }
+      expect(provider.thumbnails, 0);
+      provider.finish.complete();
+      final clock = Stopwatch()..start();
+      while (provider.thumbnails == 0 &&
+          clock.elapsed < const Duration(seconds: 2)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await tester.pump();
+      }
+      expect(provider.thumbnails, greaterThan(0));
       await tester.pumpWidget(const SizedBox());
     });
   });

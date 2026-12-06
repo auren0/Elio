@@ -78,7 +78,19 @@ class _ThumbnailCache {
 
   /// While a device scan is running, thumbnails still load, but with fewer
   /// parallel device sessions so the scan itself is not starved.
-  bool scanning = false;
+  bool _scanning = false;
+  bool get scanning => _scanning;
+  set scanning(bool value) {
+    if (_scanning == value) return;
+    _scanning = value;
+    // Held thumbnails ask again once the scan is over.
+    if (!value && holdDuringScan) epoch.value++;
+  }
+
+  /// iPhone: on a real device the scan took 0.21 s alone but 0.88 s with one
+  /// and 1.42 s with three thumbnail requests running, so previews wait for
+  /// the scan there. Android measured no such slowdown.
+  bool holdDuringScan = false;
   int get _maxConcurrent => scanning ? _scanConcurrent : _idleConcurrent;
   final _done = <String>{};
   final _loaded = <String>{}, _unavailable = <String>{}, _failed = <String>{};
@@ -120,7 +132,7 @@ class _ThumbnailCache {
   ) {
     final diskKey = DiskThumbnailCache.key(device, item);
     final key = _keyFor(device, item);
-    if (_suspended) {
+    if (suspended) {
       // Finished thumbnails stay on screen while the device is busy elsewhere.
       final ready = _cache[key];
       return ready != null && _done.contains(key) ? ready : Future.value(null);
@@ -342,7 +354,7 @@ class _ThumbnailCache {
     _inFlight.clear();
   }
 
-  bool get suspended => _suspended;
+  bool get suspended => _suspended || (_scanning && holdDuringScan);
 
   void resume() {
     if (!_suspended) return;
@@ -740,6 +752,7 @@ class _UsbImportScreenState extends State<UsbImportScreen>
     batchTimer?.cancel();
     batchTimer = null;
     thumbs.clear();
+    thumbs.holdDuringScan = value.isAppleMobile;
     thumbs.scanning = true;
     tabs.index = 0;
     setState(() {
