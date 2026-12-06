@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import 'android_companion_transfer.dart';
 
@@ -72,15 +73,24 @@ class CompanionBatchApproval {
     required this.approvedAt,
     required this.peerSha256,
     this.maxBatchDuration = const Duration(minutes: 60),
-    this.now,
-  });
+    Duration Function()? elapsed,
+  }) : _elapsed = elapsed ?? _stopwatchElapsed();
 
   final CompanionBatchManifest manifest;
   final String destinationPath;
   final int approvedAt;
   final String peerSha256;
   final Duration maxBatchDuration;
-  final int Function()? now;
+
+  /// Time since the approval, from a monotonic clock started when the user
+  /// approved. [approvedAt] is informational only: a wall clock that jumps
+  /// must not shorten or extend the approval.
+  final Duration Function() _elapsed;
+
+  static Duration Function() _stopwatchElapsed() {
+    final watch = Stopwatch()..start();
+    return () => watch.elapsed;
+  }
 
   int _nextIndex = 0;
   bool _cancelled = false;
@@ -105,8 +115,13 @@ class CompanionBatchApproval {
     if (_cancelled) {
       throw const FormatException('Batch transfer was cancelled');
     }
-    final currentTime = now != null ? now!() : DateTime.now().millisecondsSinceEpoch;
-    if (currentTime - approvedAt > maxBatchDuration.inMilliseconds) {
+    final elapsed = _elapsed();
+    if (elapsed > maxBatchDuration) {
+      debugPrint(
+        '[ELIO_NET] batch approval rejected: older than '
+        '${maxBatchDuration.inMinutes} min on the monotonic clock '
+        '(elapsed ${elapsed.inSeconds}s)',
+      );
       throw const FormatException('Batch approval has expired');
     }
     if (peerSha256 != actualPeerSha256) {

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:basic_utils/basic_utils.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../transfers/file_integrity.dart';
 
@@ -147,6 +148,20 @@ class VerifiedCopyReceipt {
   /// Receipt schema version.
   final int version;
 
+  /// Longest lifetime accepted for a receipt held on this device.
+  static const maxLifetime = Duration(minutes: 60);
+
+  Duration Function()? _sinceReceived;
+
+  /// Starts this device's own monotonic clock for the receipt. `verifiedAt`
+  /// and `expiresAt` are the signer's wall-clock readings and say nothing about
+  /// this device's clock; only their difference (the lifetime, both from the
+  /// same clock) is meaningful here, and it is counted from this moment.
+  void markReceived({Duration Function()? elapsed}) {
+    final watch = Stopwatch()..start();
+    _sinceReceived = elapsed ?? () => watch.elapsed;
+  }
+
   /// Canonical byte representation signed by the receiver and verified by the sender.
   /// Domain-separated by 'elio-move-receipt-v1' to prevent cross-protocol signature reuse.
   Uint8List get canonicalBytes {
@@ -286,14 +301,28 @@ class VerifiedCopyReceipt {
     Never reject(String reason, [MoveReceiptRejection kind = MoveReceiptRejection.mismatch]) =>
         throw MoveReceiptRejected(kind, 'Cannot authorize deletion: $reason');
 
-    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-
     if (operationType != MoveOperationType.move) {
       reject('receipt was issued for Copy, not Move', MoveReceiptRejection.invalid);
     }
 
-    if (now > expiresAt) {
-      reject('verified copy receipt has expired', MoveReceiptRejection.invalid);
+    final sinceReceived = _sinceReceived;
+    if (sinceReceived != null) {
+      final lifetime = Duration(milliseconds: expiresAt - verifiedAt);
+      final held = sinceReceived();
+      if (lifetime <= Duration.zero || lifetime > maxLifetime || held > lifetime) {
+        debugPrint(
+          '[ELIO_NET] move receipt rejected: lifetime ${lifetime.inSeconds}s '
+          '(max ${maxLifetime.inSeconds}s), held ${held.inSeconds}s on the monotonic clock',
+        );
+        reject('verified copy receipt has expired', MoveReceiptRejection.invalid);
+      }
+    } else {
+      // Not received over the wire on this device (tests, journal reload): the
+      // only reference available is a wall clock.
+      final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+      if (now > expiresAt) {
+        reject('verified copy receipt has expired', MoveReceiptRejection.invalid);
+      }
     }
 
     if (peerFingerprint != actualPeerFingerprint) {

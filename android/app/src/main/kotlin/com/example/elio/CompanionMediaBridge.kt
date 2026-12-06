@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.LruCache
@@ -46,6 +47,9 @@ class CompanionMediaBridge(private val activity: MainActivity, messenger: Binary
         val mediaId: Long, val generation: Long, val version: String,
         val name: String, val mime: String, val size: Long, val expires: Long,
         val dateAdded: Long = 0L, val duration: Long = 0L,
+        // Expiry is enforced on the monotonic clock (immune to clock changes);
+        // `expires` is only the wall-clock value sent to the receiver.
+        val expiresRealtime: Long = 0L,
     ) {
         fun data(): Map<String, Any> = mapOf(
             "token" to token, "sessionId" to session, "uri" to uri.toString(),
@@ -293,6 +297,7 @@ class CompanionMediaBridge(private val activity: MainActivity, messenger: Binary
         }
         val session = id()
         val expires = System.currentTimeMillis() + 10 * 60 * 1000
+        val expiresRealtime = SystemClock.elapsedRealtime() + 10 * 60 * 1000
         val columns = arrayOf(
             MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.SIZE,
@@ -328,7 +333,7 @@ class CompanionMediaBridge(private val activity: MainActivity, messenger: Binary
                         val token = known["$volume:$mediaId:$generation"]?.token ?: id()
                         result.add(Item(token, session, ContentUris.withAppendedId(collection, mediaId),
                             volume, mediaId, generation, version, name, mime, size, expires,
-                            dateAdded, duration))
+                            dateAdded, duration, expiresRealtime))
                     }
                 }
             } catch (e: SecurityException) {
@@ -342,7 +347,7 @@ class CompanionMediaBridge(private val activity: MainActivity, messenger: Binary
         if (!permitted()) {
             throw CompanionException.PermissionDenied("Media access permission revoked")
         }
-        if (System.currentTimeMillis() >= item.expires) {
+        if (SystemClock.elapsedRealtime() >= item.expiresRealtime) {
             throw CompanionException.SessionExpired("Selection expired. Select the items again.")
         }
         if (MediaStore.getVersion(activity, item.volume) != item.version) {

@@ -118,7 +118,6 @@ void main() {
         manifest: manifest,
         destinationPath: destDir.path,
         approvedAt: 1000,
-        now: () => 1000,
         peerSha256: 'trusted_peer_sha256',
       );
 
@@ -175,7 +174,6 @@ void main() {
         manifest: manifest,
         destinationPath: destDir.path,
         approvedAt: 1000,
-        now: () => 1000,
         peerSha256: 'expected_peer',
       );
 
@@ -215,7 +213,7 @@ void main() {
         manifest: manifest,
         destinationPath: destDir.path,
         approvedAt: 1000,
-        now: () => 1000 + const Duration(minutes: 61).inMilliseconds,
+        elapsed: () => const Duration(minutes: 61),
         peerSha256: 'expected_peer',
       );
       expect(

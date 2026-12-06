@@ -77,7 +77,7 @@ void main() {
           hash,
           3,
           uri: 'content://media/external/images/media/43',
-        ).validate(DateTime.now().millisecondsSinceEpoch),
+        ).validate(),
         throwsFormatException,
       );
       expect(
@@ -85,15 +85,7 @@ void main() {
           hash,
           3,
           id: 43,
-        ).validate(DateTime.now().millisecondsSinceEpoch),
-        throwsFormatException,
-      );
-      expect(
-        () => item(
-          hash,
-          3,
-          expiry: DateTime.now().millisecondsSinceEpoch - 1,
-        ).validate(DateTime.now().millisecondsSinceEpoch),
+        ).validate(),
         throwsFormatException,
       );
       expect(
@@ -105,28 +97,63 @@ void main() {
           hash,
           3,
           androidApi: 29,
-        ).validate(DateTime.now().millisecondsSinceEpoch),
+        ).validate(),
         throwsFormatException,
       );
     },
   );
 
-  test('expiry tolerates bounded device clock skew', () {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final tenMinutes = const Duration(minutes: 10).inMilliseconds;
+  group('expiry is counted on monotonic clocks, not wall clocks', () {
     final hash = sha256.convert([1]).toString();
-    // A phone clock a few seconds ahead of the desktop must not reject a
-    // freshly selected item (the Android bridge sets expiry to now + 10 min).
-    item(hash, 1, expiry: now + tenMinutes + 30000).validate(now);
-    // Expired items are still rejected; the phone also refuses to stage them.
-    expect(
-      () => item(hash, 1, expiry: now - 1).validate(now),
-      throwsFormatException,
-    );
-    expect(
-      () => item(hash, 1, expiry: now + tenMinutes + 120000).validate(now),
-      throwsFormatException,
-    );
+
+    test('wall-clock expiresAt set back or forward by an hour is not judged', () {
+      final wall = DateTime.now().millisecondsSinceEpoch;
+      const hour = 3600 * 1000;
+      final guard = CompanionReplayGuard();
+      // The receiver's clock an hour behind the phone: expiresAt looks like it
+      // is an hour in the future. An hour ahead: it looks an hour in the past.
+      guard.consume(item(hash, 1, expiry: wall + hour + 600000));
+      guard.consume(item(hash, 1, expiry: wall - hour));
+      expect(
+        () => item(hash, 1, expiry: 0).validate(),
+        throwsFormatException,
+      );
+    });
+
+    test('an item is rejected once its session is older than 10 minutes', () {
+      var now = Duration.zero;
+      final guard = CompanionReplayGuard(clock: () => now);
+      final session = newCompanionId();
+      guard.consume(item(hash, 1, session: session));
+      now = const Duration(minutes: 9, seconds: 59);
+      guard.consume(item(hash, 1, session: session));
+      now = const Duration(minutes: 10, seconds: 1);
+      expect(
+        () => guard.consume(item(hash, 1, session: session)),
+        throwsFormatException,
+      );
+      // A new session starts its own window.
+      guard.consume(item(hash, 1));
+    });
+
+    test('wall-clock jumps while time passes do not change the verdict', () {
+      // The injected clock stands in for the monotonic one: it only advances
+      // by real elapsed time, whatever DateTime.now() does.
+      var monotonic = Duration.zero;
+      final guard = CompanionReplayGuard(clock: () => monotonic);
+      final session = newCompanionId();
+      final offsets = [3600 * 1000, -3600 * 1000, 0];
+      for (var i = 0; i < offsets.length; i++) {
+        monotonic += const Duration(minutes: 2);
+        final wall = DateTime.now().millisecondsSinceEpoch + offsets[i];
+        guard.consume(item(hash, 1, session: session, expiry: wall + 600000));
+      }
+      monotonic += const Duration(minutes: 9);
+      expect(
+        () => guard.consume(item(hash, 1, session: session)),
+        throwsFormatException,
+      );
+    });
   });
 
   late Directory root;
@@ -841,6 +868,40 @@ void main() {
       );
       expect(await source.readAsBytes(), bytes);
       expect(destination.listSync(), isEmpty);
+    });
+
+    test('items whose wall-clock expiry looks an hour off still transfer (clock set back/forward)', () async {
+      final r = await startReceiver();
+      final wall = DateTime.now().millisecondsSinceEpoch;
+      for (final (i, expiry) in [
+        wall + 3600 * 1000 + 600000, // receiver clock an hour behind
+        wall - 3600 * 1000, // receiver clock an hour ahead
+      ].indexed) {
+        final source = File('${root.path}/jump_$i.jpg');
+        final bytes = List<int>.generate(3000 + i, (n) => (n * 7 + i) % 251);
+        await source.writeAsBytes(bytes);
+        await AndroidCompanionTransfer.probe(
+          host: '127.0.0.1',
+          port: r.receiver.port!,
+          identity: clientIdentity,
+          tlsServerName: 'localhost',
+        );
+        await AndroidCompanionTransfer.send(
+          host: '127.0.0.1',
+          port: r.receiver.port!,
+          identity: clientIdentity,
+          tlsServerName: 'localhost',
+          item: item(
+            sha256.convert(bytes).toString(),
+            bytes.length,
+            expiry: expiry,
+          ),
+          stagedOriginal: source,
+        );
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(r.errors, isEmpty);
+      expect(r.receipts, hasLength(2));
     });
 
     test('back-to-back transfers (a batch) never see a dropped connection', () async {

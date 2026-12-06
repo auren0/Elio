@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 import '../move/move_receipt.dart';
 import 'companion_batch_manifest.dart';
 import 'file_integrity.dart';
@@ -46,10 +48,18 @@ class CompanionConnectionClosedEarly implements Exception {
 }
 const _maxHeader = 128 * 1024;
 const _chunk = 64 * 1024;
-// The phone authors the expiry with its own clock. Allow a bounded difference
-// so a few seconds of device clock skew does not reject a freshly selected
-// item; expired items are still rejected.
-const _maxClockSkew = 60 * 1000;
+/// How long a selection stays usable. Time is counted with monotonic clocks
+/// only, each side on its own device: the phone from the moment of selection
+/// (CompanionMediaBridge) and the receiver from the first time it sees the
+/// session ([CompanionReplayGuard]). The wall-clock `expiresAt` in the header
+/// is never compared with the other device's clock, so a clock set back or
+/// forward cannot reject or revive an item.
+const companionItemLifetime = Duration(minutes: 10);
+
+/// Time since an arbitrary start that never jumps with the wall clock.
+typedef MonotonicClock = Duration Function();
+final Stopwatch _processClock = Stopwatch()..start();
+Duration _processElapsed() => _processClock.elapsed;
 
 String newCompanionId() {
   final random = Random.secure();
@@ -121,11 +131,12 @@ class CompanionItem {
       expiresAt: field<int>('expiresAt'),
       androidApi: field<int>('androidApi'),
     );
-    result.validate(DateTime.now().millisecondsSinceEpoch);
+    result.validate();
     return result;
   }
 
-  void validate(int now) {
+  /// Structural checks only; expiry is enforced on monotonic clocks.
+  void validate() {
     final match = RegExp(
       r'^content://media/([A-Za-z0-9_]+)/(?:(images)|(video))/media/([0-9]+)$',
     ).firstMatch(uri);
@@ -145,9 +156,7 @@ class CompanionItem {
         name.length > 255 ||
         !(mimeType.startsWith('image/') || mimeType.startsWith('video/')) ||
         mimeType.length > 128 ||
-        expiresAt <= now ||
-        expiresAt >
-            now + const Duration(minutes: 10).inMilliseconds + _maxClockSkew) {
+        expiresAt <= 0) {
       throw const FormatException('Invalid or expired companion item');
     }
     if ((match[2] != null) != mimeType.startsWith('image/')) {
@@ -261,10 +270,30 @@ class _Reader {
 /// A fresh server challenge is echoed within pinned mutual TLS. Each item ID
 /// is consumed before approval, including denied and interrupted attempts.
 class CompanionReplayGuard {
+  CompanionReplayGuard({
+    MonotonicClock? clock,
+    this.lifetime = companionItemLifetime,
+  }) : _clock = clock ?? _processElapsed;
+
+  final MonotonicClock _clock;
+  final Duration lifetime;
   final Set<String> _used = {};
   final Map<String, int> _sessionCount = {};
+  final Map<String, Duration> _firstSeen = {};
+
   void consume(CompanionItem item) {
-    item.validate(DateTime.now().millisecondsSinceEpoch);
+    item.validate();
+    final now = _clock();
+    final first = _firstSeen.putIfAbsent(item.sessionId, () => now);
+    final elapsed = now - first;
+    if (elapsed > lifetime) {
+      debugPrint(
+        '[ELIO_NET] companion item rejected: session older than '
+        '${lifetime.inSeconds}s on the monotonic clock '
+        '(elapsed ${elapsed.inSeconds}s)',
+      );
+      throw const FormatException('Invalid or expired companion item');
+    }
     final key = '${item.sessionId}:${item.itemId}';
     if (_used.length >= 10000 ||
         (_sessionCount[item.sessionId] ?? 0) >= 100 ||
@@ -629,7 +658,7 @@ class AndroidCompanionTransfer {
     bool isMove = false,
     String? moveOpId,
   }) async {
-    item.validate(DateTime.now().millisecondsSinceEpoch);
+    item.validate();
     if (await stagedOriginal.length() != item.size ||
         await sha256File(stagedOriginal) != item.sha256) {
       throw const FormatException('Selected original changed before sending');
@@ -699,7 +728,7 @@ class AndroidCompanionTransfer {
         );
         final receiptMap =
             jsonDecode(utf8.decode(receiptBytes)) as Map<String, dynamic>;
-        moveReceipt = VerifiedCopyReceipt.fromJson(receiptMap);
+        moveReceipt = VerifiedCopyReceipt.fromJson(receiptMap)..markReceived();
       }
       return moveReceipt;
     } finally {
