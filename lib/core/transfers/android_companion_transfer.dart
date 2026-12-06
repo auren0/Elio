@@ -31,6 +31,14 @@ class ReceiverUnavailable implements Exception {
       'Receiver unavailable${cause == null ? '' : ': $cause'}';
 }
 
+/// The receiver hung up while the sender still waited for [stage]
+/// (`challenge`, `approval`, `verification` or `receipt`). Still a
+/// [FormatException] with the old message, so existing handling is unchanged.
+class CompanionPeerClosed extends FormatException {
+  const CompanionPeerClosed(this.stage) : super('Device disconnected');
+  final String stage;
+}
+
 /// A peer connected, completed TLS and left without sending a header: the
 /// receiver availability check, or a phone that dropped out. Not an error.
 class CompanionConnectionClosedEarly implements Exception {
@@ -216,12 +224,17 @@ class _Reader {
   Uint8List _pending = Uint8List(0);
   int _offset = 0;
 
-  Future<Uint8List> exact(int count, {Duration timeout = _timeout}) async {
+  Future<Uint8List> exact(
+    int count, {
+    Duration timeout = _timeout,
+    String? stage,
+  }) async {
     final result = Uint8List(count);
     var written = 0;
     while (written < count) {
       if (_offset == _pending.length) {
         if (!await _iterator.moveNext().timeout(timeout)) {
+          if (stage != null) throw CompanionPeerClosed(stage);
           throw const FormatException('Device disconnected');
         }
         _pending = _iterator.current;
@@ -417,6 +430,11 @@ class AndroidCompanionTransfer {
           throw const CompanionConnectionClosedEarly();
         }
         rethrow;
+      } on SocketException {
+        // Reset instead of a clean close, same meaning.
+        throw const CompanionConnectionClosedEarly();
+      } on TlsException {
+        throw const CompanionConnectionClosedEarly();
       }
       final length = ByteData.sublistView(lengthBytes).getUint32(0);
       if (length == 0 || length > _maxHeader) {
@@ -627,7 +645,11 @@ class AndroidCompanionTransfer {
       cancellation?.attach(socket);
       identity.verify(socket);
       final reader = _Reader(socket);
-      final challenge = await reader.exact(32, timeout: _challengeTimeout);
+      final challenge = await reader.exact(
+        32,
+        timeout: _challengeTimeout,
+        stage: 'challenge',
+      );
       final headerMap = <String, dynamic>{
         ...item.toJson(),
         'challenge': base64.encode(challenge),
@@ -648,7 +670,7 @@ class AndroidCompanionTransfer {
       );
       socket.add(header);
       await socket.flush().timeout(_timeout);
-      final response = (await reader.exact(1))[0];
+      final response = (await reader.exact(1, stage: 'approval'))[0];
       if (response == 0) throw TransferRejected();
       if (response != 2) throw const FormatException('Invalid approval');
       var sent = 0;
@@ -659,18 +681,22 @@ class AndroidCompanionTransfer {
         sent += data.length;
         onProgress?.call(sent, item.size);
       }
-      if (sent != item.size || (await reader.exact(1))[0] != 1) {
+      if (sent != item.size ||
+          (await reader.exact(1, stage: 'verification'))[0] != 1) {
         throw const FormatException('Copy not verified by receiver');
       }
 
       VerifiedCopyReceipt? moveReceipt;
       if (isMove) {
-        final lengthBytes = await reader.exact(4);
+        final lengthBytes = await reader.exact(4, stage: 'receipt');
         final receiptLen = ByteData.sublistView(lengthBytes).getUint32(0);
         if (receiptLen == 0 || receiptLen > 64 * 1024) {
           throw const FormatException('Invalid Move receipt payload length');
         }
-        final receiptBytes = await reader.exact(receiptLen);
+        final receiptBytes = await reader.exact(
+          receiptLen,
+          stage: 'receipt',
+        );
         final receiptMap =
             jsonDecode(utf8.decode(receiptBytes)) as Map<String, dynamic>;
         moveReceipt = VerifiedCopyReceipt.fromJson(receiptMap);

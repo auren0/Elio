@@ -335,6 +335,18 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
         'The receiver is not running. On the computer open Elio and start receiving, check that both devices are on the same Wi-Fi and that the firewall allows Elio, then try again. Nothing was copied; the originals were not touched.',
       );
     }
+    if (error is CompanionPeerClosed) {
+      return _UiMessage(switch (error.stage) {
+        'challenge' =>
+          'The computer closed the connection before the transfer started (it was busy or restarted receiving). Nothing was copied; the originals were not touched. Try again.',
+        'approval' =>
+          'The computer closed the connection before approving the file. Nothing was copied; the originals were not touched. Try again.',
+        'verification' =>
+          'The computer closed the connection before confirming the copy, so it is not verified. The original was not touched and Move did not run. Try again.',
+        _ =>
+          'The computer closed the connection before sending the Move receipt, so the copy is not verified. The original was not touched and Move did not run. Try again.',
+      });
+    }
     if (error is TransferRejected) {
       return const _UiMessage('Transfer declined; original retained.');
     }
@@ -511,6 +523,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
   }
 
   void _onTransferError(Object error) {
+    debugPrint('[ELIO_NET] receiver transfer error: $error');
     final message = _errorMessage(error);
     final errorStr = mounted ? message.render(context) : '$error';
     tracker?.setState(
@@ -1009,6 +1022,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
             );
           }
         } catch (itemErr) {
+          debugPrint('[ELIO_NET] item "$itemName" failed: $itemErr');
           fileStopwatch.stop();
           final errStr = mounted
               ? _errorMessage(itemErr).render(context)

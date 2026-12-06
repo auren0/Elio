@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:elio/core/transfers/android_companion_transfer.dart';
+import 'package:elio/core/transfers/companion_receiver.dart';
 import 'package:elio/core/transfers/network_transfer.dart';
 import 'package:elio/core/transfers/receive_file.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -724,5 +725,132 @@ void main() {
       await sockets.cancel();
       await listener.close();
     }
+  });
+
+  group('real receiver: availability check followed by transfers', () {
+    Future<
+      ({
+        CompanionReceiverController receiver,
+        List<Object> errors,
+        List<CompanionReceipt> receipts,
+      })
+    >
+    startReceiver() async {
+      final errors = <Object>[];
+      final receipts = <CompanionReceipt>[];
+      final receiver = CompanionReceiverController(
+        identityProvider: () async => serverIdentity,
+        approve: (_) async => true,
+        replayGuard: CompanionReplayGuard(),
+        onTransferError: errors.add,
+        onReceipt: receipts.add,
+      );
+      expect(
+        await receiver.start(
+          bindAddress: InternetAddress.loopbackIPv4,
+          port: 0,
+          destination: destination,
+        ),
+        isTrue,
+      );
+      addTearDown(() async {
+        await receiver.stop();
+        receiver.dispose();
+      });
+      return (receiver: receiver, errors: errors, receipts: receipts);
+    }
+
+    Future<void> sendOne(int port, int index, {required bool probeFirst}) async {
+      final source = File('${root.path}/stage_$index.jpg');
+      final bytes = List<int>.generate(2000 + index, (n) => (n + index) % 251);
+      await source.writeAsBytes(bytes);
+      if (probeFirst) {
+        await AndroidCompanionTransfer.probe(
+          host: '127.0.0.1',
+          port: port,
+          identity: clientIdentity,
+          tlsServerName: 'localhost',
+        );
+      }
+      await AndroidCompanionTransfer.send(
+        host: '127.0.0.1',
+        port: port,
+        identity: clientIdentity,
+        tlsServerName: 'localhost',
+        item: item(sha256.convert(bytes).toString(), bytes.length),
+        stagedOriginal: source,
+      );
+    }
+
+    test('check then transfer, repeated, never sees a dropped connection', () async {
+      final r = await startReceiver();
+      for (var i = 0; i < 20; i++) {
+        await sendOne(r.receiver.port!, i, probeFirst: true);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(r.errors, isEmpty);
+      expect(r.receipts, hasLength(20));
+    });
+
+    test('a transfer that arrives while the previous connection is still closing is not dropped', () async {
+      final r = await startReceiver();
+      // Stands in for the availability check / previous file: connects, takes
+      // the challenge and lingers before hanging up.
+      final holder = await SecureSocket.secure(
+        await Socket.connect('127.0.0.1', r.receiver.port!),
+        host: 'localhost',
+        context: clientIdentity.context,
+      );
+      final held = StreamIterator(holder);
+      await held.moveNext();
+      Timer(const Duration(milliseconds: 600), holder.destroy);
+      await sendOne(r.receiver.port!, 1, probeFirst: false);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(r.errors, isEmpty);
+      expect(r.receipts, hasLength(1));
+    });
+
+    test('receiver hanging up mid-protocol: error names the stage, nothing is published, original stays', () async {
+      final listener = await AndroidCompanionTransfer.bind(
+        address: InternetAddress.loopbackIPv4,
+        port: 0,
+        identity: serverIdentity,
+      );
+      addTearDown(listener.close);
+      listener.listen((socket) async {
+        socket.add(List<int>.filled(32, 7));
+        await socket.flush();
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        socket.destroy(); // closes before approving
+      });
+      final source = File('${root.path}/stage.jpg');
+      final bytes = List<int>.generate(3000, (n) => n % 251);
+      await source.writeAsBytes(bytes);
+      await expectLater(
+        AndroidCompanionTransfer.send(
+          host: '127.0.0.1',
+          port: listener.port,
+          identity: clientIdentity,
+          tlsServerName: 'localhost',
+          item: item(sha256.convert(bytes).toString(), bytes.length),
+          stagedOriginal: source,
+        ),
+        throwsA(
+          isA<CompanionPeerClosed>().having((e) => e.stage, 'stage', 'approval'),
+        ),
+      );
+      expect(await source.readAsBytes(), bytes);
+      expect(destination.listSync(), isEmpty);
+    });
+
+    test('back-to-back transfers (a batch) never see a dropped connection', () async {
+      final r = await startReceiver();
+      for (var i = 0; i < 20; i++) {
+        await sendOne(r.receiver.port!, i, probeFirst: false);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(r.errors, isEmpty);
+      expect(r.receipts, hasLength(20));
+    });
   });
 }

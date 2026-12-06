@@ -137,6 +137,7 @@ class CompanionReceiverController extends ChangeNotifier {
     _notify();
     _active?.cancel();
     _active = null;
+    _releaseWaiters();
     currentBatchApproval?.cancel();
     currentBatchApproval = null;
     await _subscription?.cancel();
@@ -161,19 +162,46 @@ class CompanionReceiverController extends ChangeNotifier {
     }
   }
 
+  /// How long a new connection waits for the previous one to be released.
+  /// A sender opens one connection per file (and one for the availability
+  /// check) and starts the next as soon as it has the verdict, while this side
+  /// is still closing the last socket and removing its partial folder.
+  @visibleForTesting
+  static const handoverGrace = Duration(seconds: 5);
+
+  final _released = <Completer<void>>[];
+
+  void _releaseWaiters() {
+    for (final waiter in _released) {
+      if (!waiter.isCompleted) waiter.complete();
+    }
+  }
+
   void _handleSocket(SecureSocket socket) {
+    unawaited(_serve(socket));
+  }
+
+  Future<void> _serve(SecureSocket socket) async {
+    if (_active != null && phase == ListenerPhase.listening) {
+      final waiter = Completer<void>();
+      _released.add(waiter);
+      debugPrint('[ELIO_NET] receiver busy, new connection waits for handover');
+      await waiter.future.timeout(handoverGrace, onTimeout: () {});
+      _released.remove(waiter);
+    }
     final identity = _identity;
     final destination = _destination;
     if (phase != ListenerPhase.listening ||
         identity == null ||
         destination == null ||
         _active != null) {
+      debugPrint('[ELIO_NET] receiver dropped a connection (busy or stopped)');
       socket.destroy();
       return;
     }
     final cancellation = CompanionCancellation();
     _active = cancellation;
-    unawaited(() async {
+    await () async {
       try {
         final receipt = await AndroidCompanionTransfer.receive(
           socket: socket,
@@ -206,8 +234,12 @@ class CompanionReceiverController extends ChangeNotifier {
         onTransferError?.call(failure);
       } finally {
         if (identical(_active, cancellation)) _active = null;
+        if (_released.isNotEmpty) {
+          final next = _released.removeAt(0);
+          if (!next.isCompleted) next.complete();
+        }
       }
-    }());
+    }();
   }
 
   @override
@@ -216,6 +248,7 @@ class CompanionReceiverController extends ChangeNotifier {
     _generation++;
     _active?.cancel();
     _active = null;
+    _releaseWaiters();
     currentBatchApproval?.cancel();
     currentBatchApproval = null;
     unawaited(_subscription?.cancel());
