@@ -330,6 +330,11 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
   }
 
   _UiMessage _errorMessage(Object error) {
+    if (error is ReceiverUnavailable) {
+      return const _UiMessage(
+        'The receiver is not running. On the computer open Elio and start receiving, check that both devices are on the same Wi-Fi and that the firewall allows Elio, then try again. Nothing was copied; the originals were not touched.',
+      );
+    }
     if (error is TransferRejected) {
       return const _UiMessage('Transfer declined; original retained.');
     }
@@ -878,6 +883,23 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
         phoneStatus = const _UiMessage('Reading selected originals…');
       });
       newTracker.start();
+
+      // Before any original is read or staged: is anything listening?
+      if (mounted) {
+        setState(
+          () => phoneStatus = const _UiMessage(
+            'Checking that the receiver is running…',
+          ),
+        );
+      }
+      await AndroidCompanionTransfer.probe(
+        host: host.text.trim(),
+        port: targetPort,
+        identity: configured,
+        tlsServerName: receiverPeer.dnsName,
+        cancellation: transfer,
+      );
+      if (transfer.cancelled) throw TransferCancelled();
 
       for (var i = 0; i < picked.length; i++) {
         currentIndex = i;

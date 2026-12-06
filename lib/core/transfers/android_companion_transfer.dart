@@ -12,6 +12,30 @@ import 'receive_file.dart';
 import 'transfer_file.dart';
 
 const _timeout = Duration(seconds: 30);
+
+// A reachable receiver answers a TCP connect at once and finishes the TLS
+// handshake in well under a second on a LAN, so waiting 30 s for either only
+// makes a missing receiver look like a hang.
+const _connectTimeout = Duration(seconds: 8);
+const _handshakeTimeout = Duration(seconds: 10);
+const _challengeTimeout = Duration(seconds: 10);
+const _probeTimeout = Duration(seconds: 4);
+
+/// Nothing usable answered at the receiver address: Elio's receiver is not
+/// running there, or the PC is unreachable. Raised before any file is read.
+class ReceiverUnavailable implements Exception {
+  const ReceiverUnavailable([this.cause]);
+  final Object? cause;
+  @override
+  String toString() =>
+      'Receiver unavailable${cause == null ? '' : ': $cause'}';
+}
+
+/// A peer connected, completed TLS and left without sending a header: the
+/// receiver availability check, or a phone that dropped out. Not an error.
+class CompanionConnectionClosedEarly implements Exception {
+  const CompanionConnectionClosedEarly();
+}
 const _maxHeader = 128 * 1024;
 const _chunk = 64 * 1024;
 // The phone authors the expiry with its own clock. Allow a bounded difference
@@ -141,9 +165,34 @@ class CompanionReceipt {
 class CompanionCancellation {
   bool cancelled = false;
   SecureSocket? _socket;
+  ConnectionTask<Socket>? _connecting;
+  Socket? _raw;
+  final _signal = Completer<void>();
   void cancel() {
     cancelled = true;
+    if (!_signal.isCompleted) _signal.complete();
+    _connecting?.cancel();
+    _raw?.destroy();
     _socket?.destroy();
+  }
+
+  void attachConnecting(ConnectionTask<Socket> task) {
+    if (cancelled) {
+      task.cancel();
+      // The cancelled attempt completes with an error nobody awaits.
+      unawaited(task.socket.then<void>((s) => s.destroy(), onError: (_) {}));
+      throw TransferCancelled();
+    }
+    _connecting = task;
+  }
+
+  void attachRaw(Socket socket) {
+    _connecting = null;
+    if (cancelled) {
+      socket.destroy();
+      throw TransferCancelled();
+    }
+    _raw = socket;
   }
 
   void attach(SecureSocket socket) {
@@ -154,7 +203,11 @@ class CompanionCancellation {
     _socket = socket;
   }
 
-  void detach() => _socket = null;
+  void detach() {
+    _socket = null;
+    _raw = null;
+    _connecting = null;
+  }
 }
 
 class _Reader {
@@ -163,12 +216,12 @@ class _Reader {
   Uint8List _pending = Uint8List(0);
   int _offset = 0;
 
-  Future<Uint8List> exact(int count) async {
+  Future<Uint8List> exact(int count, {Duration timeout = _timeout}) async {
     final result = Uint8List(count);
     var written = 0;
     while (written < count) {
       if (_offset == _pending.length) {
-        if (!await _iterator.moveNext().timeout(_timeout)) {
+        if (!await _iterator.moveNext().timeout(timeout)) {
           throw const FormatException('Device disconnected');
         }
         _pending = _iterator.current;
@@ -210,6 +263,99 @@ class CompanionReplayGuard {
 }
 
 class AndroidCompanionTransfer {
+  /// Connects and completes mutual TLS. Both steps stop at once when
+  /// [cancellation] fires, so Cancel works while still waiting for the PC.
+  static Future<SecureSocket> _openSecure({
+    required String host,
+    required int port,
+    required TransferIdentity identity,
+    required String tlsServerName,
+    CompanionCancellation? cancellation,
+    Duration connectTimeout = _connectTimeout,
+    Duration handshakeTimeout = _handshakeTimeout,
+  }) async {
+    final task = await Socket.startConnect(host, port);
+    cancellation?.attachConnecting(task);
+    final Socket raw;
+    try {
+      raw = await task.socket.timeout(
+        connectTimeout,
+        onTimeout: () {
+          task.cancel();
+          throw TimeoutException('Connecting timed out', connectTimeout);
+        },
+      );
+    } catch (_) {
+      if (cancellation?.cancelled ?? false) throw TransferCancelled();
+      rethrow;
+    }
+    try {
+      cancellation?.attachRaw(raw);
+      // Destroying the raw socket does not always fail a handshake in flight,
+      // so Cancel is raced against it explicitly.
+      return await Future.any<SecureSocket>([
+        SecureSocket.secure(
+          raw,
+          host: tlsServerName,
+          context: identity.context,
+        ).timeout(handshakeTimeout),
+        if (cancellation != null)
+          cancellation._signal.future.then<SecureSocket>(
+            (_) => throw TransferCancelled(),
+          ),
+      ]);
+    } catch (_) {
+      raw.destroy();
+      if (cancellation?.cancelled ?? false) throw TransferCancelled();
+      rethrow;
+    }
+  }
+
+  /// Quick check, before any original is staged, that Elio's receiver answers
+  /// at this address. Completes the same TLS handshake a transfer would and
+  /// reads the receiver's challenge, then hangs up without sending anything.
+  /// Throws [ReceiverUnavailable] when nothing answers within [timeout].
+  static Future<void> probe({
+    required String host,
+    required int port,
+    required TransferIdentity identity,
+    required String tlsServerName,
+    CompanionCancellation? cancellation,
+    Duration timeout = _probeTimeout,
+  }) async {
+    SecureSocket? socket;
+    try {
+      try {
+        socket = await _openSecure(
+          host: host,
+          port: port,
+          identity: identity,
+          tlsServerName: tlsServerName,
+          cancellation: cancellation,
+          connectTimeout: timeout,
+          handshakeTimeout: timeout,
+        );
+      } on TransferCancelled {
+        rethrow;
+      } on HandshakeException {
+        rethrow; // Pairing/certificate problem, not "not running".
+      } catch (error) {
+        throw ReceiverUnavailable(error);
+      }
+      cancellation?.attach(socket);
+      identity.verify(socket);
+      try {
+        await _Reader(socket).exact(32, timeout: timeout);
+      } catch (error) {
+        if (cancellation?.cancelled ?? false) throw TransferCancelled();
+        throw ReceiverUnavailable(error);
+      }
+    } finally {
+      cancellation?.detach();
+      socket?.destroy();
+    }
+  }
+
   static Future<SecureServerSocket> bind({
     required InternetAddress address,
     required int port,
@@ -262,7 +408,17 @@ class AndroidCompanionTransfer {
       final challenge = List<int>.generate(32, (_) => random.nextInt(256));
       socket.add(challenge);
       await socket.flush().timeout(_timeout);
-      final length = ByteData.sublistView(await reader.exact(4)).getUint32(0);
+      final Uint8List lengthBytes;
+      try {
+        lengthBytes = await reader.exact(4);
+      } on FormatException catch (e) {
+        // EOF before the first header byte: nothing was requested.
+        if (e.message == 'Device disconnected') {
+          throw const CompanionConnectionClosedEarly();
+        }
+        rethrow;
+      }
+      final length = ByteData.sublistView(lengthBytes).getUint32(0);
       if (length == 0 || length > _maxHeader) {
         throw const FormatException('Invalid header length');
       }
@@ -460,23 +616,18 @@ class AndroidCompanionTransfer {
         await sha256File(stagedOriginal) != item.sha256) {
       throw const FormatException('Selected original changed before sending');
     }
-    final raw = await Socket.connect(host, port, timeout: _timeout);
-    late SecureSocket socket;
-    try {
-      socket = await SecureSocket.secure(
-        raw,
-        host: tlsServerName,
-        context: identity.context,
-      ).timeout(_timeout);
-    } catch (_) {
-      raw.destroy();
-      rethrow;
-    }
+    final socket = await _openSecure(
+      host: host,
+      port: port,
+      identity: identity,
+      tlsServerName: tlsServerName,
+      cancellation: cancellation,
+    );
     try {
       cancellation?.attach(socket);
       identity.verify(socket);
       final reader = _Reader(socket);
-      final challenge = await reader.exact(32);
+      final challenge = await reader.exact(32, timeout: _challengeTimeout);
       final headerMap = <String, dynamic>{
         ...item.toJson(),
         'challenge': base64.encode(challenge),

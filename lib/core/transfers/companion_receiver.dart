@@ -197,6 +197,9 @@ class CompanionReceiverController extends ChangeNotifier {
           currentBatchApproval = null;
         }
         onReceipt?.call(receipt);
+      } on CompanionConnectionClosedEarly {
+        // The sender's availability check (or a dropped link): no request was
+        // made, so there is nothing to report.
       } catch (failure) {
         currentBatchApproval?.cancel();
         currentBatchApproval = null;

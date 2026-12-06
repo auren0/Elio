@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:elio/core/transfers/android_companion_transfer.dart';
 import 'package:elio/core/transfers/network_transfer.dart';
+import 'package:elio/core/transfers/receive_file.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Future<List<int>> fixture(String name) =>
@@ -139,6 +140,146 @@ void main() {
   });
   tearDown(() async {
     if (await root.exists()) await root.delete(recursive: true);
+  });
+
+  group('receiver availability check and cancellation', () {
+    Future<ServerSocket> silentServer() async {
+      // Accepts TCP and then says nothing: a stuck or wrong service.
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final held = <Socket>[];
+      server.listen(held.add);
+      addTearDown(() async {
+        for (final socket in held) {
+          socket.destroy();
+        }
+        await server.close();
+      });
+      return server;
+    }
+
+    test('nothing listening: fails fast with ReceiverUnavailable', () async {
+      final closed = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = closed.port;
+      await closed.close();
+      final clock = Stopwatch()..start();
+      await expectLater(
+        AndroidCompanionTransfer.probe(
+          host: '127.0.0.1',
+          port: port,
+          identity: clientIdentity,
+          tlsServerName: 'localhost',
+        ),
+        throwsA(isA<ReceiverUnavailable>()),
+      );
+      expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+    });
+
+    test('a silent peer times out instead of hanging', () async {
+      final server = await silentServer();
+      final clock = Stopwatch()..start();
+      await expectLater(
+        AndroidCompanionTransfer.probe(
+          host: '127.0.0.1',
+          port: server.port,
+          identity: clientIdentity,
+          tlsServerName: 'localhost',
+          timeout: const Duration(milliseconds: 300),
+        ),
+        throwsA(isA<ReceiverUnavailable>()),
+      );
+      expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+    });
+
+    test('cancel interrupts the wait for a silent peer', () async {
+      final server = await silentServer();
+      final cancellation = CompanionCancellation();
+      final clock = Stopwatch()..start();
+      final result = AndroidCompanionTransfer.probe(
+        host: '127.0.0.1',
+        port: server.port,
+        identity: clientIdentity,
+        tlsServerName: 'localhost',
+        cancellation: cancellation,
+        timeout: const Duration(seconds: 20),
+      );
+      final outcome = expectLater(result, throwsA(isA<TransferCancelled>()));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      cancellation.cancel();
+      await outcome;
+      expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+    });
+
+    test('cancel before the check starts never connects', () async {
+      final server = await silentServer();
+      final cancellation = CompanionCancellation()..cancel();
+      await expectLater(
+        AndroidCompanionTransfer.probe(
+          host: '127.0.0.1',
+          port: server.port,
+          identity: clientIdentity,
+          tlsServerName: 'localhost',
+          cancellation: cancellation,
+        ),
+        throwsA(isA<TransferCancelled>()),
+      );
+    });
+
+    test('send cancelled while waiting for the PC stops at once and leaves the file alone', () async {
+      final server = await silentServer();
+      final source = File('${root.path}/stage.jpg');
+      final bytes = List<int>.generate(1000, (n) => n % 251);
+      await source.writeAsBytes(bytes);
+      final cancellation = CompanionCancellation();
+      final clock = Stopwatch()..start();
+      final result = AndroidCompanionTransfer.send(
+        host: '127.0.0.1',
+        port: server.port,
+        identity: clientIdentity,
+        tlsServerName: 'localhost',
+        item: item(sha256.convert(bytes).toString(), bytes.length),
+        stagedOriginal: source,
+        cancellation: cancellation,
+      );
+      final outcome = expectLater(result, throwsA(isA<TransferCancelled>()));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      cancellation.cancel();
+      await outcome;
+      expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+      expect(await source.readAsBytes(), bytes);
+    });
+
+    test('against a running receiver the check succeeds and is not an error there', () async {
+      final listener = await AndroidCompanionTransfer.bind(
+        address: InternetAddress.loopbackIPv4,
+        port: 0,
+        identity: serverIdentity,
+      );
+      try {
+        final received = listener.first.then(
+          (socket) => AndroidCompanionTransfer.receive(
+            socket: socket,
+            identity: serverIdentity,
+            destination: destination,
+            maxBytes: 1024,
+            replayGuard: CompanionReplayGuard(),
+            approve: (_) async => true,
+          ),
+        );
+        final outcome = expectLater(
+          received,
+          throwsA(isA<CompanionConnectionClosedEarly>()),
+        );
+        await AndroidCompanionTransfer.probe(
+          host: '127.0.0.1',
+          port: listener.port,
+          identity: clientIdentity,
+          tlsServerName: 'localhost',
+        );
+        await outcome;
+      } finally {
+        await listener.close();
+      }
+    });
   });
 
   test('paired selected original is independently verified at approved destination', () async {
