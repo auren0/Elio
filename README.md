@@ -16,6 +16,21 @@ Elio transfers photos and videos from a phone to a Windows PC privately, without
 
 Android application ID: `io.github.auren0.elio` (changed from the development ID `com.example.elio`; this is a new app to Android, so the old build is not updated and **devices must be paired again**).
 
+<!-- Uncomment after adding the files listed in docs/screenshots/README.md.
+## Screenshots
+
+<table align="center">
+  <tr>
+    <td align="center"><img src="docs/screenshots/gallery-windows.png" alt="USB gallery on Windows" width="480"><br>USB gallery on Windows</td>
+    <td align="center"><img src="docs/screenshots/picker-android.png" alt="Media picker on Android" width="300"><br>Media picker on Android</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/pairing.png" alt="Pairing" width="300"><br>Pairing</td>
+    <td align="center"><img src="docs/screenshots/move-dialog.png" alt="Move confirmation" width="300"><br>Move confirmation</td>
+  </tr>
+</table>
+-->
+
 ## Ways to transfer
 
 - **Wi-Fi Copy and Move (Android phone to Windows).** Both devices must be on the same local network and paired once. Copy never changes the phone. Move copies first and trashes the phone originals only after the PC has re-checked them (see below).

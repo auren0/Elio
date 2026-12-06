@@ -16,6 +16,21 @@ Elio переносит фото и видео с телефона на ПК с 
 
 Идентификатор приложения Android: `io.github.auren0.elio` (раньше был девелоперский `com.example.elio`). Для Android это новое приложение: старая сборка не обновляется, **устройства нужно сопрягать заново**.
 
+<!-- Раскомментировать после добавления файлов из docs/screenshots/README.md.
+## Скриншоты
+
+<table align="center">
+  <tr>
+    <td align="center"><img src="docs/screenshots/gallery-windows.png" alt="USB-галерея в Windows" width="480"><br>USB-галерея в Windows</td>
+    <td align="center"><img src="docs/screenshots/picker-android.png" alt="Выбор медиа на Android" width="300"><br>Выбор медиа на Android</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/pairing.png" alt="Сопряжение" width="300"><br>Сопряжение</td>
+    <td align="center"><img src="docs/screenshots/move-dialog.png" alt="Подтверждение Move" width="300"><br>Подтверждение Move</td>
+  </tr>
+</table>
+-->
+
 ## Способы переноса
 
 - **Copy и Move по Wi-Fi (телефон Android → Windows).** Оба устройства в одной локальной сети и один раз сопряжены. Copy телефон не меняет. Move сначала копирует и переносит оригиналы на телефоне в корзину только после того, как ПК перепроверил копии (см. ниже).
