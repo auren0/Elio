@@ -2782,14 +2782,31 @@ class _UsbImportScreenState extends State<UsbImportScreen>
                   key: const ValueKey('service-files-bar'),
                   children: [
                     Expanded(
-                      child: Text(
-                        context.trf(
-                          catalog.showServiceFiles
-                              ? 'Service files shown: {count}'
-                              : 'Service files hidden: {count}',
-                          {'count': '${catalog.serviceCount}'},
-                        ),
-                        style: Theme.of(context).textTheme.bodySmall,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            context.trf(
+                              catalog.showServiceFiles
+                                  ? 'Service files shown: {count}'
+                                  : 'Service files hidden: {count}',
+                              {'count': '${catalog.serviceCount}'},
+                            ),
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          if (scanProgress.skippedServiceFolders > 0)
+                            Text(
+                              context.trf(
+                                'Folders protected by Android: {count}',
+                                {
+                                  'count':
+                                      '${scanProgress.skippedServiceFolders}',
+                                },
+                              ),
+                              key: const ValueKey('protected-folders-note'),
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                        ],
                       ),
                     ),
                     TextButton(

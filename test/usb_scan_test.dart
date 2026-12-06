@@ -76,6 +76,57 @@ void main() {
   );
 
   test(
+    'protected service folders are counted but do not fail the scan',
+    () async {
+      final updates = <UsbScanProgress>[];
+      final media = await decodeUsbMediaScan(
+        Stream.fromIterable([
+          item(0),
+          {
+            'event': 'scanSkipped',
+            'id': 'a',
+            'code': 2147753993,
+            'stage': 'open',
+          },
+          {
+            'event': 'scanSkipped',
+            'id': 'b',
+            'code': 2147753993,
+            'stage': 'open',
+          },
+          item(1),
+          {...summary(2), 'skippedServiceFolders': 2},
+        ]),
+        onProgress: updates.add,
+      ).toList();
+      expect(media.length, 2);
+      expect(updates.last.state, UsbScanState.complete);
+      expect(updates.last.errors, 0);
+      expect(updates.last.skippedServiceFolders, 2);
+    },
+  );
+  test(
+    'a skipped-folder count that does not match the events is rejected',
+    () async {
+      await expectLater(
+        decodeUsbMediaScan(
+          Stream.fromIterable([
+            item(0),
+            {
+              'event': 'scanSkipped',
+              'id': 'a',
+              'code': 2147753993,
+              'stage': 'open',
+            },
+            item(1),
+            {...summary(2), 'skippedServiceFolders': 5},
+          ]),
+        ).toList(),
+        throwsFormatException,
+      );
+    },
+  );
+  test(
     'permanent folder error preserves siblings and exposes detail',
     () async {
       final media = <UsbMedia>[], updates = <UsbScanProgress>[];

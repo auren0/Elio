@@ -45,6 +45,7 @@ class ScanProvider implements UsbMediaProvider, UsbMediaScanAware {
         mediaAccepted: photos + videos + (misreport ? 1 : 0),
         photosAccepted: photos,
         videosAccepted: videos,
+        skippedServiceFolders: last.skippedServiceFolders,
       ),
     );
     callbacks.add((update) {
@@ -78,6 +79,41 @@ Future<void> pumpScan(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('protected service folders are a note, not a scan warning', (
+    tester,
+  ) async {
+    final provider = ScanProvider();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: UsbImportScreen(provider: provider)),
+      ),
+    );
+    await pumpScan(tester);
+    provider.streams.single
+      ..add(photo)
+      ..add(
+        const UsbMedia(
+          id: 'svc',
+          name: 'cache.jpg',
+          size: null,
+          video: false,
+          folders: [
+            UsbFolder(id: 's', name: 'Internal storage'),
+            UsbFolder(id: 'd', name: '.thumbnails'),
+          ],
+        ),
+      );
+    provider.callbacks.last!(const UsbScanProgress(skippedServiceFolders: 2));
+    unawaited(provider.streams.single.close());
+    await pumpScan(tester);
+    expect(find.text('Folders protected by Android: 2'), findsOneWidget);
+    expect(find.text('Service files hidden: 1'), findsOneWidget);
+    expect(
+      find.text('Catalog counts do not match discovery. Retry the scan.'),
+      findsNothing,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
   testWidgets('catalog mismatch remains visible with retry and partial media', (
     tester,
   ) async {

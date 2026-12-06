@@ -369,6 +369,8 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
     return child;
   };
   unsigned int unavailable = 0, folders = 0, photos = 0, videos = 0;
+  // Service folders the phone refuses to open (see the scan loop). Not errors.
+  unsigned int skipped_service = 0;
   std::unordered_set<std::wstring> emitted;
   std::unordered_set<std::wstring> enumerated, classified;
   unsigned int references = 0, invalid_references = 0, containers = 0;
@@ -396,6 +398,7 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
     std::cout << "{\"event\":\"" << event << "\",\"foldersVisited\":" << folders
               << ",\"photos\":" << photos << ",\"videos\":" << videos
               << ",\"errors\":" << unavailable
+              << ",\"skippedServiceFolders\":" << skipped_service
               << ",\"diagnostics\":{\"objectReferences\":" << references
               << ",\"objectsEnumerated\":" << enumerated.size()
               << ",\"invalidReferences\":" << invalid_references
@@ -407,11 +410,14 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
               << ",\"unprocessed\":" << (enumerated.size() - classified.size())
               << ",\"hiddenMedia\":" << hidden_media << "}}\n" << std::flush;
   };
-  auto report = [&](const std::wstring& id, HRESULT error, const char* operation) {
+  auto report = [&](const std::wstring& id, HRESULT error, const char* operation,
+                    const char* stage = nullptr, const std::string& path = "") {
     ++unavailable;
     std::cout << "{\"event\":\"scanError\",\"id\":" << Json(id)
               << ",\"operation\":\"" << operation << "\",\"code\":"
-              << static_cast<unsigned long>(error) << "}\n" << std::flush;
+              << static_cast<unsigned long>(error);
+    if (stage) std::cout << ",\"stage\":\"" << stage << "\",\"folders\":[" << path << "]";
+    std::cout << "}\n" << std::flush;
   };
   progress("scanStarted");
   TraverseDeviceFolders(Folder{WPD_DEVICE_OBJECT_ID, ""}, [&](const Folder& folder, auto& pending) {
@@ -420,9 +426,11 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
     ComPtr<IEnumPortableDeviceObjectIDs> objects;
     HRESULT folder_error = E_FAIL;
     const unsigned int errors_before = unavailable;
+    const char* stage = "open";
     const bool complete = EnumerateFolder(
       [&]() {
         objects.Reset();
+        stage = "open";
         if (disconnected) return EnumerationState::permanent;
         folder_error = content->EnumObjects(0, parent.c_str(), nullptr, &objects);
         if (SUCCEEDED(folder_error) && !objects) folder_error = E_UNEXPECTED;
@@ -432,6 +440,7 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
         if (disconnected) return EnumerationBatch{{}, EnumerationState::permanent};
         PWSTR ids[64]{};
         DWORD fetched = 0;
+        stage = "next";
         folder_error = objects->Next(64, ids, &fetched);
         EnumerationBatch batch;
         for (DWORD i = 0; i < 64; ++i) {
@@ -527,8 +536,21 @@ static HRESULT Enumerate(IPortableDeviceContent* content) {
       }, backoff);
     // A metadata error was already reported for its exact object. Do not
     // misreport that as an additional failed folder/driver HRESULT.
-    if (!complete && (FAILED(folder_error) || unavailable == errors_before)) {
-      report(parent, FAILED(folder_error) ? folder_error : HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "enumeration");
+    // Measured on an Android phone: EnumObjects on app-private folders under
+    // Android/data fails with 0x80042009 on every scan, and `adb shell` gets
+    // "Permission denied" on the same paths. Those folders are service storage
+    // the gallery hides, so they are counted separately instead of failing the
+    // scan. The same error anywhere else still marks the scan incomplete.
+    const bool protected_service_folder = !complete && folder.service &&
+        unavailable == errors_before && std::strcmp(stage, "open") == 0 &&
+        folder_error == static_cast<HRESULT>(0x80042009u);
+    if (protected_service_folder) {
+      ++skipped_service;
+      std::cout << "{\"event\":\"scanSkipped\",\"id\":" << Json(parent)
+                << ",\"code\":" << static_cast<unsigned long>(folder_error)
+                << ",\"stage\":\"open\",\"folders\":[" << folder.ancestors << "]}\n" << std::flush;
+    } else if (!complete && (FAILED(folder_error) || unavailable == errors_before)) {
+      report(parent, FAILED(folder_error) ? folder_error : HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "enumeration", stage, folder.ancestors);
     }
     progress("scanProgress");
   }, [&]() { return !disconnected; }, [](const Folder& folder) { return folder.service; });

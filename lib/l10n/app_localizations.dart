@@ -186,6 +186,7 @@ const _ru = <String, String>{
   'Hide': 'Скрыть',
   'Service files hidden: {count}': 'Скрыто служебных файлов: {count}',
   'Service files shown: {count}': 'Показаны служебные файлы: {count}',
+  'Folders protected by Android: {count}': 'Папки под защитой Android: {count}',
   'Visible after filters': 'Видно после фильтров',
   'Thumbnails loaded (session)': 'Миниатюр загружено (сеанс)',
   'Thumbnails unavailable': 'Миниатюры недоступны',

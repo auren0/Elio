@@ -205,6 +205,7 @@ class UsbScanProgress {
     this.duplicateMedia = 0,
     this.captureMetadataChecked = 0,
     this.captureMetadataScreenshots = 0,
+    this.skippedServiceFolders = 0,
   });
   final UsbScanState state;
   final int foldersVisited;
@@ -213,6 +214,10 @@ class UsbScanProgress {
   final UsbEnumerationCounts? enumeration;
   final int mediaAccepted, photosAccepted, videosAccepted, duplicateMedia;
   final int captureMetadataChecked, captureMetadataScreenshots;
+
+  /// Service folders (app-private storage under Android/data, dot-folders)
+  /// the phone refused to open. They are not counted as scan errors.
+  final int skippedServiceFolders;
 }
 
 abstract class UsbMediaScanAware {
@@ -233,6 +238,7 @@ Stream<UsbMedia> decodeUsbMediaScan(
   var terminal = false, completed = false;
   var duplicateMedia = 0;
   var captureMetadataChecked = 0, captureMetadataScreenshots = 0;
+  var skippedService = 0;
   UsbEnumerationCounts? enumeration;
   final ids = <String>{};
   void notify(UsbScanState state) => onProgress?.call(
@@ -248,6 +254,7 @@ Stream<UsbMedia> decodeUsbMediaScan(
       duplicateMedia: duplicateMedia,
       captureMetadataChecked: captureMetadataChecked,
       captureMetadataScreenshots: captureMetadataScreenshots,
+      skippedServiceFolders: skippedService,
     ),
   );
   StreamSubscription<Map<String, dynamic>>? subscription;
@@ -283,6 +290,11 @@ Stream<UsbMedia> decodeUsbMediaScan(
               notify(UsbScanState.scanning);
               return;
             }
+            if (event == 'scanSkipped') {
+              skippedService++;
+              notify(UsbScanState.scanning);
+              return;
+            }
             if (event != null) {
               if (!const {
                 'scanStarted',
@@ -293,6 +305,11 @@ Stream<UsbMedia> decodeUsbMediaScan(
                 throw const FormatException('Unknown scan response');
               }
               folders = value['foldersVisited'] as int;
+              final reportedSkips = value['skippedServiceFolders'];
+              if (reportedSkips != null &&
+                  (reportedSkips is! int || reportedSkips != skippedService)) {
+                throw const FormatException('Skipped folder count mismatch');
+              }
               if (value['diagnostics'] != null) {
                 enumeration = UsbEnumerationCounts.fromJson(
                   value['diagnostics'] as Map,
