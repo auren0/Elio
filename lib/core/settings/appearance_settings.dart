@@ -12,7 +12,7 @@ class AppearanceSettings extends ChangeNotifier {
   static const defaultVideoVolume = 100.0;
   SharedPreferences? _preferences;
   ThemeMode mode = ThemeMode.system;
-  Locale locale = const Locale('ru');
+  Locale locale = const Locale('en');
   String font = 'GoogleSans';
   int accent = monochromeAccent;
   bool autoplayVideos = false;

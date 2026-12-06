@@ -40,7 +40,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final first = AppearanceSettings();
     await first.load();
-    expect(first.locale.languageCode, 'ru');
+    expect(first.locale.languageCode, 'en');
     expect(first.font, 'GoogleSans');
     expect(first.autoplayVideos, isFalse);
     expect(first.openHeicExternally, isFalse);
@@ -126,7 +126,7 @@ void main() {
   testWidgets('preloaded settings apply the saved accent on the first frame', (
     tester,
   ) async {
-    SharedPreferences.setMockInitialValues({'appearance.accent': 2});
+    SharedPreferences.setMockInitialValues({'appearance.accent': 2, 'appearance.language': 'ru'});
     final settings = AppearanceSettings();
     await settings.load();
     await tester.pumpWidget(ElioApp(settings: settings));
@@ -235,10 +235,43 @@ void main() {
     expect(warning, contains('Ошибка Windows 0x800700AA'));
     expect(warning, contains('Разблокируйте телефон'));
   });
+  test('first launch without a saved language is English, saved Russian stays',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final fresh = AppearanceSettings();
+    await fresh.load();
+    expect(fresh.locale.languageCode, 'en');
+    expect((await SharedPreferences.getInstance()).containsKey('appearance.language'), isFalse);
+
+    SharedPreferences.setMockInitialValues({'appearance.language': 'ru'});
+    final saved = AppearanceSettings();
+    await saved.load();
+    expect(saved.locale.languageCode, 'ru');
+    expect((await SharedPreferences.getInstance()).getString('appearance.language'), 'ru');
+
+    SharedPreferences.setMockInitialValues({'appearance.language': 'xx'});
+    final invalid = AppearanceSettings();
+    await invalid.load();
+    expect(invalid.locale.languageCode, 'en');
+  });
+  testWidgets('settings list English first, then Russian; app starts in English',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.pumpWidget(const ElioApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(FluentIcons.settings_24_regular));
+    await tester.pumpAndSettle();
+    expect(find.text('Settings'), findsWidgets);
+    final segments = tester
+        .widget<SegmentedButton<String>>(find.byType(SegmentedButton<String>).first)
+        .segments;
+    expect(segments.map((e) => e.value), ['en', 'ru']);
+    expect(segments.map((e) => (e.label as Text).data), ['English', 'Русский']);
+  });
   testWidgets('Monochrome accent chip is displayed first in both languages', (
     tester,
   ) async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'appearance.language': 'ru'});
     await tester.pumpWidget(const ElioApp());
     await tester.pumpAndSettle();
     await tester.tap(find.byIcon(FluentIcons.settings_24_regular));
@@ -280,7 +313,7 @@ void main() {
   testWidgets(
     'language, accent, font and theme update without navigation reset',
     (tester) async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'appearance.language': 'ru'});
       await tester.pumpWidget(const ElioApp());
       await tester.pumpAndSettle();
       expect(find.text('Настройки'), findsOneWidget);

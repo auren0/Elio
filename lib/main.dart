@@ -99,7 +99,7 @@ class _ElioAppState extends State<ElioApp> {
         title: 'Elio',
         debugShowCheckedModeBanner: false,
         locale: settings.locale,
-        supportedLocales: const [Locale('ru'), Locale('en')],
+        supportedLocales: const [Locale('en'), Locale('ru')],
         localizationsDelegates: const [
           AppLocalizations.delegate,
           GlobalMaterialLocalizations.delegate,
@@ -158,7 +158,7 @@ class _ElioAppState extends State<ElioApp> {
       title: 'Elio',
       debugShowCheckedModeBanner: false,
       locale: settings.locale,
-      supportedLocales: const [Locale('ru'), Locale('en')],
+      supportedLocales: const [Locale('en'), Locale('ru')],
       localizationsDelegates: const [
         AppLocalizations.delegate,
         GlobalMaterialLocalizations.delegate,
@@ -480,8 +480,8 @@ class _Settings extends StatelessWidget {
           children: [
             SegmentedButton<String>(
               segments: const [
-                ButtonSegment(value: 'ru', label: Text('Русский')),
                 ButtonSegment(value: 'en', label: Text('English')),
+                ButtonSegment(value: 'ru', label: Text('Русский')),
               ],
               selected: {settings.locale.languageCode},
               onSelectionChanged: settings.ready
