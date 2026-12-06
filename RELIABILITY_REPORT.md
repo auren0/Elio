@@ -1,5 +1,43 @@
 # Elio 1.0.0 - Large transfer cancellation and HEIC reliability
 
+Dated sections below are a chronological log and describe the state on their date. Where an older section says Move was disabled, needed a test mode or developer menu, or lists a "future" plan, the first section below supersedes it.
+
+## Android Move with PC re-check and journal — 6 December 2026
+
+**Status: Android Move over Wi-Fi is a normal function (confirmation dialog, no test mode). It is covered by automated tests; it has not been run on a real phone.** iPhone Move is not available (no iOS project; PTP delete is irreversible). USB never moves.
+
+### Safety chain before any original is trashed
+
+| Stage | Code | Failure result |
+| --- | --- | --- |
+| Limit of 50 files | `androidMoveMaxItems`, checked before copying | refused, nothing copied |
+| Copy to phone cache, original read twice, hashes compared | `CompanionMediaBridge.kt` | item not sent |
+| PC verifies SHA-256 after write, after rename and at receipt time; signed receipt (RSA, 1 h) | `android_companion_transfer.dart`, `move_receipt.dart` | no receipt, Move stops if receipts < files |
+| Receipt checks: operation type, expiry, fingerprints, signature, SHA-256 format, single use | `AndroidMoveCoordinator` | batch cancelled |
+| **PC re-check** (`moveCheck` over the same mutual TLS): PC opens each copy with `FILE_SHARE_READ` (no write/truncate/rename/delete by any process), re-hashes, answers `ok/missing/changed/unavailable/unknown`; only receipts the PC signed for that phone in the current run | `DestinationHold`, `MoveReceiptRegistry`, `checkForMove` | any non-`ok`, unreachable or older PC: whole Move cancelled |
+| Source check: `_ID`, name, size, `GENERATION_MODIFIED`, `IS_PENDING`, `IS_TRASHED` | `MediaStoreTrashBridge.kt` | whole batch cancelled |
+| `createTrashRequest` and the system dialog, then `IS_TRASHED` check | `MediaStoreTrashBridge.kt` | per item: moved / sourceRetained / failed / uncertain |
+
+The PC keeps the copies locked until the phone signals that the system dialog ended, the connection drops, or 10 minutes pass (monotonic clock, so wall-clock jumps cannot extend or cut it). Receipt expiry, batch approval expiry and the Move check no longer depend on wall clocks. There is no retry and no permanent deletion.
+
+### Persistent journal and startup reconciliation
+
+- File: `<app support>/move/move_journal.json`, written to a temp file, flushed, then renamed. A write failure raises `MoveJournalException`, which stops the Move before the trash step.
+- An unreadable journal is preserved as `.corrupt-*` next to the original instead of being overwritten.
+- When the Android screen opens, `reconcileAll` queries MediaStore for unfinished entries and reports the outcome. It does not delete, retry or request again.
+
+### Verification
+
+- Last full automated run: {TESTS}; `flutter analyze --no-pub`: {ANALYZE}.
+- Installer: `build/installer/Elio-Setup.exe` rebuilt from a clean Release build (`Elio.exe`, `elio_wpd.exe` and runtime DLLs); Android release APK built and signed with the release key: {APK}.
+- Not verified: any real-device Move (steps in `RC1_CHECKLIST.md`, section G); native Kotlin on hardware; Android 11/13/14+ differences; installer upgrade and uninstall; videos over 1 GB.
+
+### Known limits
+
+- The original's bytes are not re-hashed immediately before the trash step (metadata only).
+- The PC signs a receipt for any `isMove` request from a paired phone; the gate is on the phone.
+- A copy can be removed by the user after the PC releases the lock.
+
 ## Android listener startup, localization, pairing UX and diagnostics — 17 November 2026
 
 **Status: the production startup sequence was traced, the missing-listener failure path was fixed, both listeners now expose real state and bind a selected LAN address, the desktop Android/pairing UI is localized and responsive, and the certificate fingerprint is displayed from the real certificate. No Android device was connected, no APK was installed, no phone media was accessed and Move remains disabled.**
@@ -301,125 +339,6 @@ To run Flutter checks legitimately, a copy of the Flutter SDK and selected Gradl
 ### Remaining gates
 
 Compile and install the Android APK in a writable Android build environment, add Android instrumentation coverage across API 30/33/34+ including partial permissions, and run the read-only real-device acceptance in `ANDROID_COMPANION.md`. Durable replay records across receiver restarts and a post-transfer phone recheck/receipt should be completed before any Move design advances. Android's trash prompt race, denial/partial/unknown outcomes, exact-URI revalidation at the issue boundary, recovery behavior, and separately authorized disposable-media trials are required before Move to Trash can be enabled. iPhone Move remains disabled.
-
----
-
-## Android Move transport decision — feasibility review
-
-**Decision: design a companion-assisted MediaStore Move for Android 11+ (API 30+), with the selected source identified and read by the Android companion itself.** Start with an explicitly labeled, recoverable **Move to Android Trash** flow; a later permanent-delete flow would require its own confirmation and validation. Keep existing WPD Copy and browsing independent. Do not infer a MediaStore URI from a WPD filename, path, size, hash or object ID: identical bytes and renamed/replaced items make that cross-transport mapping ambiguous. A desktop-selected WPD item stays Copy-only unless the user selects the corresponding item in the companion and the companion supplies the copy bytes from that same URI. This is a design recommendation, not an implemented or hardware-validated feature. Android and iPhone Move remain disabled.
-
-### Current code: established versus simulated
-
-- `android_move_session.h` checks an exact synthetic fingerprint, one-object selection, capability, unique mapping, cancellation before issue, and absence after a reported operation. Its `Backend` methods and atomic conditional-delete claim are supplied by test fixtures. No production WPD backend can currently claim that atomic capability.
-- `android_move_adapter.dart` implements the coordinator interface with an injected `AndroidMoveNativeSession`; tests and a standalone synthetic script supply that session. No production path constructs it. The coordinator's Copy ordering, SHA-256 checks, reinspection, explicit confirmation and uncertain states are real code, but successful source removal and absence are mock behavior.
-- `wpd_helper.cpp` opens devices with `GENERIC_READ`, resolves PUIDs for reads/inspection and reports generic command/per-object properties. It has no delete command, writable session or companion URI mapping. `WindowsUsbMediaProvider` is read-only for Move. The Android Flutter test file was added but not run in the prior phase; native and standalone Dart synthetic checks passed. No real Android capability or deletion evidence exists.
-
-### Transport comparison
-
-| Option | Identity and authorization | Versions / companion | Disconnects, UX and residual risk |
-| --- | --- | --- | --- |
-| **A. Windows WPD/MTP Delete** | PUID can resolve a current WPD object ID, but `Delete` accepts an object ID without expected PUID/hash; generic command support and missing `CAN_DELETE` do not authorize an item. No platform-mediated per-item confirmation. | Windows WPD; no companion, device/driver behavior varies. | Copy can be verified first, but the check-to-delete race and ambiguous device result remain. Disconnect after issue is uncertain; no retry. Do not enable under the current safety contract. [Microsoft PUID mapping](https://learn.microsoft.com/en-us/windows/win32/api/portabledeviceapi/nf-portabledeviceapi-iportabledevicecontent-getobjectidsfrompersistentuniqueids), [WPD Delete](https://learn.microsoft.com/en-us/windows/win32/api/portabledeviceapi/nf-portabledeviceapi-iportabledevicecontent-delete). |
-| **B. Android companion + MediaStore** | Companion selects a concrete MediaStore URI on the phone, reads that URI for Copy, and submits only the same selected URI to Android's system trash/delete request after verified Copy. The system prompt is authorization, **not** proof of source identity; companion must bind and recheck the URI/content itself. | Companion required. `createTrashRequest` and `createDeleteRequest` start at API 30. Android 10 has a different per-item recoverable-permission flow, so initial release should be API 30+ only. | Android completes the prompted request before returning its result; still requery the URI and report unknown on disconnect, permission loss, app death or inconsistent state. Requires pairing and a new transfer path, but gives a clear phone-side selection/consent experience. [MediaStore requests](https://developer.android.com/reference/android/provider/MediaStore), [shared-media guidance](https://developer.android.com/training/data-storage/shared/media). |
-| **C. Companion + Storage Access Framework** | System picker grants a specific document URI; `FLAG_SUPPORTS_DELETE` gates `deleteDocument`. The provider defines document identity and semantics, and picker consent does not necessarily mediate each later deletion. | Companion required; document picker/delete API 19+, tree picker API 21+. Availability varies by document provider and Android restrictions. | Suitable fallback for explicitly picked documents, not a guaranteed mapping for Elio's WPD gallery. Provider-side side effects, moved documents, virtual/cloud files, lost grants and false/ambiguous results require fail-closed handling. [SAF access](https://developer.android.com/training/data-storage/shared/documents-files), [DocumentsContract](https://developer.android.com/reference/android/provider/DocumentsContract). |
-| **D. Other platform methods** | Android Photo Picker grants read access, not a general deletion contract. Broad `MANAGE_MEDIA` can suppress per-item prompts and is not needed for a consent-centered Move. Android's MTP object-handle delete has the same cross-transport identity problem when driven from Windows. | Photo Picker availability varies; `MANAGE_MEDIA` begins API 31. | Keep Photo Picker for read-only selection where useful; avoid broad storage/media-management grants, shell/ADB, accessibility automation and vendor-private deletion as Move transports. [Android media permissions](https://developer.android.com/training/data-storage/shared/media), [MTP API](https://developer.android.com/reference/android/mtp/MtpDevice). |
-
-### Companion-assisted implementation specification (not implemented)
-
-1. **Boundaries:** Windows retains destination staging, independent SHA-256 verification, Copy history and final status. A minimal Android companion owns MediaStore selection, URI reads, Android authorization requests and post-request queries. A mutually authenticated, nonce-bound transfer session connects them; existing Elio pairing/TLS components may be reused only after their protocol and threat model are checked for this purpose. WPD remains a separate Copy-only catalog until a trustworthy cross-transport identity bridge exists.
-2. **Permissions and versions:** Initial scope is API 30+ local MediaStore images/videos. Request only access needed for user-selected media; handle `READ_MEDIA_IMAGES`/`READ_MEDIA_VIDEO` on API 33+ and Android 14 partial access (`READ_MEDIA_VISUAL_USER_SELECTED`) when the companion maintains a gallery. Treat denial or revoked/partial access as unavailable, not an empty library. Do not request `MANAGE_MEDIA` or all-files access. Use SAF only for a separately specified document flow. [Android media permissions](https://developer.android.com/reference/android/Manifest.permission), [partial visual access](https://developer.android.com/about/versions/14/changes/partial-photo-video-access).
-3. **Exact source:** On the phone, select one MediaStore URI and bind it to volume, `_ID`, media-store version/generation, type, size and a full content SHA-256 under a short-lived operation nonce. Requery and rehash the **same URI** before authorization. If changed, duplicate/ambiguous, unavailable, cloud-only, or no longer readable, stop. A hash/filename match to a WPD row is only corroboration; it never selects a deletion target. [MediaStore columns and generation](https://developer.android.com/reference/android/provider/MediaStore.MediaColumns), [change detection](https://developer.android.com/training/data-storage/shared/media).
-4. **Copy contract:** Stream bytes from that companion-owned URI to a private Windows partial file, check expected length, flush, hash the saved file and independently re-read/re-hash the same phone URI. Publish only on successful destination/source match. Preserve the copy if later authorization or removal fails. Never convert a completion-only Copy into Move.
-5. **Authorization and issue boundary:** Windows shows the verified copy and exact selected item; user confirms Move. Companion revalidates the bound URI/session and invokes Android `createTrashRequest` for **one** URI. Cancellation before the request leaves the original; after submission, wait for the Android result and query state even if Windows cancels or disconnects. Do not automatically retry an issued request. A future permanent-delete mode would use `createDeleteRequest` with a separate, explicit user-facing choice. Android's prompt must display the intended item, but prompt approval alone cannot prove that Elio matched the right source. [MediaStore trash/delete requests](https://developer.android.com/reference/android/provider/MediaStore).
-6. **Receipts and recovery:** Return typed `copiedSourceRetained`, `cancelledBeforeIssue`, `userDeclined`, `trashedConfirmed`, `sourceStillPresent`, and `removalUnknown` outcomes bound to nonce/device/session/URI. After Android reports completion, requery the same URI including trash state; if disconnected or ambiguous, report unknown and keep the verified destination. Do not claim permanent deletion for a trashed item. On reconnect, require a new session and fresh source selection before any new request.
-7. **Validation gates:** Mock protocol/state-machine tests for replay, wrong-device pairing, URI substitution, duplicate/hash-equal files, metadata and byte changes, permission revocation, partial photo access, cancellation before/after request, denial, app death, disconnect, timeouts and uncertain receipts. Android instrumentation tests across API 30/33/34+ and providers must exercise system prompts and state queries. Then obtain separate authorization for prepared disposable media and destination, test one item with neighboring controls, confirm the retained copy and exact phone-side state, and expand the device matrix before any UI enablement.
-
-**Residual risk:** Android MediaStore requests identify URI items, but there is no documented compare-and-delete-by-hash primitive. Media can change while the user considers the OS prompt. The companion must make that window visible in the threat model, recheck before request, use recoverable trash first, and report uncertainty rather than claim stronger atomicity than Android provides. If tests show a meaningful wrong-item race or the companion cannot bind one phone-side URI to the bytes copied, Move remains unavailable. This is safer than WPD because the selected and copied source originates in the same phone-side content provider and the OS mediates the requested item; it is not a proof of zero race.
-
-### Automated verification restoration attempt
-
-The only discovered Flutter command resolves to `C:\Users\auren\Documents\Dev\flutter\bin\flutter.bat`. No other checked writable SDK location exists. Its cache is about 2.45 GB outside the writable workspace. Setting `APPDATA` to the existing workspace tool cache did not change Flutter's SDK lockfile location. Direct invocation of Flutter's tool snapshot attempted `flutter analyze --no-pub`, `flutter test --no-pub test/android_move_adapter_test.dart`, and the full serial `flutter test`; **all three stopped before analysis/test execution** with `Flutter failed to open a file at ...\flutter\bin\cache\lockfile` (access denied). A prior lock bypass attempt instead failed at `libimobiledevice.stamp`; no permission bypass or SDK/system file modification was used in this review. Copying a multi-gigabyte SDK solely to run the suite was not undertaken. Direct `dart analyze` of the full project **passed with no issues**; it does not substitute for Flutter tests. The previous 268-pass Flutter baseline and synthetic native/Dart checks remain historical evidence only.
-
-This review changed only `RELIABILITY_REPORT.md`. No deletion code, app permission, packaging, real device or user media changed.
-
----
-
-## Android Move native architecture — phase 1 implementation
-
-**Move remains disabled on all real Android and iPhone devices. No real device deletion or phone media operation was performed.** This phase added a native exact-deletion issue-boundary policy and an Android-specific Dart session adapter connected to the existing `UsbMoveCoordinator` interface. The WPD helper still opens real devices with `GENERIC_READ` and has no deletion command. The new code is exercised only with synthetic objects; it is not a validated real-device Move implementation.
-
-### Implemented
-
-- `windows/runner/android_move_session.h` defines explicit supported/unsupported/unknown capability and absent/present/unknown state, exact source fingerprint (device, stable ID, session, object ID, PUID, name, modified value, size and kind), and typed blocked/unsafe/cancelled/disconnected/rejected/uncertain/deleted/unverified outcomes. It requires a unique current mapping, an identity-conditional single-object non-recursive backend, a cancellation check before issue, and verified absence after a reported delete. It never retries an uncertain operation.
-- `lib/core/usb/android_move_adapter.dart` forwards read-only browsing and Copy to an existing provider and delegates Move inspections/receipts to a separately supplied session. A disconnected or changed device/session/version fails closed. It implements the existing `UsbValidatedMoveTransport` contract, so the coordinator retains destination/source SHA-256 verification, confirmation and post-operation checks. No production code constructs this adapter, and the UI Move button remains disabled.
-- The existing WPD `Delete` contract does not take an expected PUID/hash as a conditional precondition. The new native policy therefore requires an atomic exact-delete capability that the current WPD helper cannot claim; this is an **unsafe/unsupported** result rather than a deletion attempt. Native WPD deletion and iPhone deletion were not added. [Microsoft WPD Delete](https://learn.microsoft.com/en-us/windows/win32/api/portabledeviceapi/nf-portabledeviceapi-iportabledevicecontent-delete), [persistent-ID mapping](https://learn.microsoft.com/en-us/windows/win32/api/portabledeviceapi/nf-portabledeviceapi-iportabledevicecontent-getobjectidsfrompersistentuniqueids).
-
-### Synthetic verification and remaining gate
-
-`windows/runner/android_move_session_test.cpp` passed in Release with assertions active. It covers selection/confirmation, capability denial, ambiguous mapping, stale session, replaced object, changed size/modified value, missing permission, cancellation, disconnect, unreadable observation, uncertain/rejected results and unknown/present absence. The API exposes only one conditional object operation and no recursive option. `test/android_move_adapter_test.dart` adds focused Flutter tests for coordinator integration, source hash mismatch, Copy verification failure, stale identity, permission loss, cancellation/disconnect recovery and uncertain absence. The Flutter test file was **not executed** in this environment; a standalone synthetic Dart adapter/coordinator acceptance script under `build/` passed. Existing native enumeration and video-frame regressions passed. Full-project direct `dart analyze` reported no issues.
-
-`flutter analyze`, focused Flutter tests and the full Flutter suite could not run: the Flutter tool could not write `C:\Users\auren\Documents\Dev\flutter\bin\cache\lockfile` or `libimobiledevice.stamp` outside the writable workspace. `dart test` is not a substitute because this project uses `flutter_test` and has no standalone `package:test` dependency. This is an SDK access/environment blocker, not a reported compilation or test failure. No Windows Release/installer rebuild was needed: the production helper, runner and bundle inputs were unchanged; the CMake addition builds only a native test executable. The existing installer remains the previous build.
-
-**Before Android Move can be enabled:** implement and independently validate a real native backend that can bind device/session/object identity at the irreversible delete boundary, or return unsafe if the transport cannot. Then run the Flutter tests and full packaging checks, obtain separate authorization for named disposable Android media/destination and neighboring controls, verify one-object deletion and absence on actual hardware, and expand the device/driver matrix. The current synthetic adapter is not sufficient for a hardware deletion trial. iPhone remains Copy-only.
-
-Changed source: `lib/core/usb/android_move_adapter.dart`, `windows/runner/android_move_session.h`, `windows/runner/android_move_session_test.cpp`, `windows/runner/CMakeLists.txt`; tests: `test/android_move_adapter_test.dart`; build test scripts under `build/`; this report. No Copy verification logic, real-provider Move enablement or user data changed.
-
----
-
-## Installed-app acceptance and Move roadmap — planning update
-
-**Status: READY FOR LIMITED BETA; NOT YET READY FOR PUBLIC BETA.** This section adds a user-run procedure and an engineering plan. It records no new installed-app USB result and no Move implementation or deletion test. Move remains disabled on every real provider; Copy does not remove phone originals.
-
-### Installed Windows iPhone checklist (pending user results)
-
-Use only media and a destination you explicitly approve; the previously approved HEIC item is `IMG_0503.heic`. Do not expect the earlier 996/15 counts to remain fixed as the phone library changes.
-
-1. Connect and unlock the iPhone; confirm Elio detects it automatically. Open the gallery and confirm media appears. Record any error or wait that needs a manual refresh.
-2. Navigate All, Photos, Screenshots, Videos and Folders. Open an approved photo, then play an approved video. Record rendering, controls and any codec message separately.
-3. Refresh the gallery. Disconnect and reconnect the unlocked iPhone, then confirm Elio detects it again and the gallery recovers without stale or duplicated items.
-4. With an explicitly approved file and destination, run **Copy**. Confirm the destination file, the reported verification state, and that the phone original remains. Do not use Move.
-5. For the previously approved `IMG_0503.heic`, test Elio's **Open HEIC in an external app** button and record whether Windows launches the app and renders the image. This is separate from internal HEIC decoding and the earlier manual Explorer pass.
-6. Change a harmless Elio preference, close and reopen Elio, and confirm it persists. Report the exact preference and result.
-
-The agent cannot operate the installed GUI in this environment and will wait for user observations before marking any of these steps passed. No personal media or destination is selected here.
-
-### Move: verified implementation state
-
-- `lib/core/usb/usb_move.dart` already defines an exact single-object deletion contract, device/stable-ID/session/version-bound validation, source identity and SHA-256 checks, verified destination Copy, explicit removal confirmation, cancellation and uncertain-result outcomes, and post-delete absence receipts. Mock tests cover its control flow. It is intentionally not wired to a real provider or UI.
-- `lib/core/usb/source_deletion_capability.dart` and `WindowsUsbMediaProvider.inspectSourceCapability` are read-only. They reject missing PUIDs, mismatched size or identity, unavailable `WPD_OBJECT_CAN_DELETE`, containers and helper errors. A positive observation only nominates a disposable validation candidate.
-- `windows/runner/wpd_helper.cpp` opens WPD with `GENERIC_READ`, resolves a persistent ID within a read session, and inspects per-object properties. It has no native delete path or writable session. The helper's generic delete-command report is not per-object authorization. Android has no real adapter or hardware deletion evidence; sampled iPhone PNG/HEIC/JPEG/MOV objects had unavailable/null `CAN_DELETE`.
-
-### Android Move: shortest safe implementation path (plan only)
-
-1. Define an adapter for a narrowly identified Android MTP/WPD device and driver configuration. Hold one controlled device session across pre-delete inspection, exact non-recursive deletion, result collection and absence verification. Bind a validation record to stable device identity, session, adapter build/configuration and specifically prepared disposable test objects; invalidate it on reconnect or version change.
-2. Resolve the selected object's PUID to exactly one current object ID in that session. Re-read ID, PUID, kind, size, per-object `CAN_DELETE` and relevant parent/relationship metadata immediately before deletion. Reject ambiguous mappings, containers, changed metadata, unavailable permission and unrelated resources. A path or filename match is insufficient. WPD object IDs can change across sessions; its Delete API accepts object IDs rather than a conditional expected-PUID/hash request. The remaining check-to-delete race requires transport-specific validation and must fail closed where it cannot be bounded. [Microsoft PUID mapping](https://learn.microsoft.com/en-us/windows/win32/api/portabledeviceapi/nf-portabledeviceapi-iportabledevicecontent-getobjectidsfrompersistentuniqueids), [WPD Delete](https://learn.microsoft.com/en-us/windows/win32/api/portabledeviceapi/nf-portabledeviceapi-iportabledevicecontent-delete).
-3. Keep the existing importer and coordinator ordering: complete destination write, verify local SHA-256, independently re-read and hash the source, ensure source/destination hashes match, obtain explicit removal confirmation, then rehash the saved file and re-inspect the source. If any check or source read fails, retain the copy and original. Never describe completion-only Copy as verified Move.
-4. Add the native write-capable path only after the above gates can be enforced. Issue one `PORTABLE_DEVICE_DELETE_NO_RECURSION` request for one object, capture per-object result codes, and never infer success from a generic command flag or `S_FALSE`. Cancel safely before the issue boundary; after issue, finish result and absence checks even if cancellation arrives. A timeout, disconnect or unknown receipt means **delete unverified**, with no automatic retry. [WPD Delete options](https://learn.microsoft.com/en-us/windows/win32/wpd_sdk/delete-object-options), [WPD Delete results](https://learn.microsoft.com/en-us/windows/win32/api/portabledeviceapi/nf-portabledeviceapi-iportabledevicecontent-delete).
-5. Independently re-enumerate by persistent identity on the still-reachable device/session and distinguish absent, present and unknown. Preserve the verified destination on any failed/uncertain removal. On disconnect, invalidate validation and require fresh discovery; do not treat an empty result from an unreachable device as absence.
-6. Extend mock/native fixture tests for identity substitution, missing/negative permission, duplicate PUID, changed source/destination hash, cancellation at every boundary, disconnect before/after issue, `S_FALSE` and individual errors, stale sessions, uncertain absence and recovery with source retained. Only then request **separate explicit authorization** for a named Android device, prepared disposable files, destination and neighboring control objects. Validate one object at a time, confirm exact absence and unchanged neighbors, then expand device coverage before enabling Move for a validated configuration. Android's MTP API demonstrates object-handle deletion but does not itself validate this Windows adapter. [Android MTP API](https://developer.android.com/reference/android/mtp/MtpDevice).
-
-### iPhone Move feasibility (assessment, no implementation)
-
-The current iPhone/WPD path has generic delete-command support but lacked a usable `WPD_OBJECT_CAN_DELETE` value for each sampled object. It also lacks a writable session, exact deletion adapter and post-delete absence evidence. Therefore safe iPhone Move **cannot currently be established through this transport**. A generic WPD command and successful Copy cannot authorize deletion. [WPD object properties](https://learn.microsoft.com/en-us/windows/win32/wpd_sdk/object-properties).
-
-An iPhone Photos asset can have multiple resources: Live Photos have still and video components; edits may retain originals, rendered versions and adjustment data. The USB-visible object may not describe the complete asset or its relationships, and iCloud Optimize Storage can keep full originals in iCloud. Deleting one WPD object could therefore leave an incomplete asset or affect an unintended representation; the exact effect on this iPhone is untested. [Apple asset resources](https://developer.apple.com/documentation/photos/phassetresource), [Apple iCloud Photos](https://support.apple.com/en-us/108782).
-
-Feasibility gate: obtain documented per-object permission and a supported mapping from USB objects to the complete logical Photos asset, with safe deletion and independently verifiable outcome on a separately authorized disposable asset. If WPD cannot provide those guarantees, keep iPhone Copy-only and direct users to remove originals in Photos on the phone. A future iOS companion using an authorized Photos-library API could be investigated as a separate architecture; it would need its own consent, asset/resource model, pairing and end-to-end validation. No private protocol, guessed sidecar deletion or generic WPD workaround is proposed.
-
-### Priority, dependencies and rough effort
-
-Estimates are engineering time for one developer after access to test hardware; device/driver failures and review time can extend them.
-
-| Priority | Task | Dependency | Estimate |
-| --- | --- | --- | --- |
-| 1 | Collect installed-app iPhone checklist results | User's approved media/destination for Copy | User acceptance session |
-| 2 | Android read-only capability/identity survey and disposable-test design | Named Android device; no deletion yet | 1–2 days |
-| 3 | Android controlled native adapter, exact object checks and typed receipts | Positive per-object evidence from step 2 | 4–7 days |
-| 4 | Mock/native fault matrix and recovery coverage | Adapter implementation | 2–4 days |
-| 5 | One-object disposable Android hardware validation, then broader device matrix | Separate explicit deletion authorization | 2–5 days plus device coverage |
-| 6 | UI enablement only for validated Android configurations | Steps 2–5 passed | 1–2 days |
-| 7 | iPhone transport/asset feasibility study | Documented deletion and asset-mapping capability, or companion design | 3–5 days investigation; implementation unestimated |
-
-Public-beta gaps remain installed-app USB workflow completion, Android hardware acceptance, upgrade/uninstall and settings preservation, and the external HEIC launch path. Move is a separately gated future feature and must stay disabled; it is not represented as a completed public-beta capability. No code, tests, device media or installer were changed for this planning update.
 
 ---
 

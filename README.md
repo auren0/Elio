@@ -1,21 +1,62 @@
 # Elio
 
-Elio is an early-stage Flutter application intended for private, local photo and video transfers. It creates a device identity on launch, but the UI still supports transfers only with externally provisioned credentials; a usable self-service pairing flow is not yet available.
+Elio transfers photos and videos from a phone to a Windows PC privately, without any cloud. Version 1.0.0 targets Windows and Android.
 
-## Current state
+| Platform | Role |
+| --- | --- |
+| Windows (x64) | Receiver, USB gallery and copier |
+| Android 11+ (API 30) | Companion that sends from the phone |
 
-The app includes an adaptive Material 3 shell, session-only theme selection, a native media picker and grouping by EXIF capture date. A UI-independent network layer transfers one file per mutually authenticated TLS connection, checks peer certificate fingerprints, limits the header and received file size, streams data to disk, and verifies SHA-256 before acknowledging. It removes partial files on handled failures; a process crash may leave a partial file. The selected media list is temporary.
+Android application ID: `io.github.auren0.elio` (changed from the development ID `com.example.elio`; this is a new app to Android, so the old build is not updated and **devices must be paired again**).
 
-On each device, import its own certificate and private key, the CA that signed the peer certificate, and the peer certificate SHA-256 fingerprint verified through a trusted channel. The sender's TLS hostname validation also requires the receiver certificate to be valid for the entered IP address. Manually imported credentials stay in memory and must be imported for each session. Choose a destination directory on the receiver and use the same port on both devices; select a file in Media and press its send icon. Every incoming file requires explicit approval. Automatic identity and trust storage exist but are not yet connected to pairing or transfers. The certificates and private keys in `test/fixtures/tls` are public test fixtures and must never be used outside tests. Protocol version 2 uses a four-byte big-endian JSON header length, a UTF-8 JSON header (`version`, `name`, `size`, `sha256`), a one-byte accept/reject response, the exact file bytes after acceptance, and a one-byte success acknowledgement. Version 1 is incompatible. Files are sent without loading them wholly into memory.
+## Ways to transfer
 
-Device identities use an individually generated RSA key and self-signed certificate. The private key is exportable because Dart's TLS API takes key bytes; the app stores it in `flutter_secure_storage` and holds it in memory during use. This is encrypted platform storage, not a non-exportable hardware-backed TLS key. Storage corruption or access errors stop identity initialization without silently regenerating it. Platform storage and backup/restore behavior need real-device verification.
+- **Wi-Fi Copy and Move (Android phone to Windows).** Both devices must be on the same local network and paired once. Copy never changes the phone. Move copies first and trashes the phone originals only after the PC has re-checked them (see below).
+- **USB Copy (iPhone and Android to Windows).** Read-only. The PC reads the phone through Windows Portable Devices (WPD) with a bundled helper, shows a gallery, and copies the selected items with SHA-256 verification. Nothing on the phone is written or deleted.
+- **iPhone Move is not available.** Over USB (PTP/WPD) a delete is immediate and irreversible, iCloud-optimized photos show up as if they were local, and there is no iOS companion app or `ios/` project that could verify the copy and show a platform confirmation. iPhone USB is copy-only by design.
 
-## Run and verify
+## Companion protocol v3
 
-Install Flutter stable (developed with Flutter 3.47.9), then run `flutter pub get`, `flutter run`, `flutter analyze`, and `flutter test`. Windows and Android builds can be attempted from Windows with the relevant toolchains installed. iOS builds require macOS and Xcode; Linux builds require a Linux toolchain.
+- **Pairing:** TCP 49328. Both screens show the same 10-character code; each side proves possession of its private key and the peer certificate is saved in secure storage. There is no automatic discovery: the phone enters the PC's IPv4 address.
+- **Transfer:** TCP 49329, mutual TLS with the exact paired certificate pinned, one connection per file, a fresh 32-byte challenge on every connection.
+- **Approval:** one approval on the PC for a batch of up to 50 files. The PC writes into a private `.elio-companion-*` folder, verifies byte count and SHA-256, re-hashes the saved file, publishes it under a unique name and only then acknowledges. Existing files are never overwritten.
+- Details, firewall rule and acceptance steps: [ANDROID_COMPANION.md](ANDROID_COMPANION.md).
 
-## Remaining work
+## Move (Android, over Wi-Fi)
 
-Authenticated pairing and device-specific certificate provisioning, discovery, resumable transfer, persistent settings/history, accessibility and performance profiling, and real-device interoperability testing are all outstanding. No platform-to-platform transfer combination has been verified. The receiver currently writes directly to an exclusively created destination; a crash may leave an incomplete file visible. Mobile directory access and lifecycle handling require device testing.
+1. Choose up to **50 files** and confirm the Move dialog. More than 50 is refused before anything is copied.
+2. Each file is copied and verified as in Copy. For Move the PC returns a signed receipt (valid one hour).
+3. **PC re-check:** the phone asks the PC over the same mutual TLS to re-hash every copy. The PC locks the copies against write, rename and delete, answers `ok`, `missing`, `changed` or `unavailable`, and holds them until the phone signals that the system dialog is finished. Any answer other than `ok`, or an unreachable PC, cancels the whole Move.
+4. The phone verifies each original (id, name, size, modification generation) and asks Android to move them to the **trash** through the system confirmation dialog. Nothing is deleted permanently; items stay recoverable from the Android trash for about 30 days.
+5. A persistent journal on the phone records each Move; on the next start Elio reconciles unfinished operations with MediaStore and tells the user the outcome. It never deletes or retries on its own.
 
-Automated tests include UI-driven sending and approved receiving over localhost TLS with a simulated file picker, a TLS transfer to a separate localhost receiver process, checksum and byte comparison, certificate pin rejection, cancellation, interrupted streams, and malformed headers. They do not establish cross-device or platform compatibility.
+Move needs a current Elio on the PC; an older PC build closes the connection and the Move is cancelled.
+
+## Install
+
+- **Windows:** run `Elio-Setup.exe` (per-user, no administrator rights, installs to `%LOCALAPPDATA%\Programs\Elio`). See [windows/INSTALLER.md](windows/INSTALLER.md).
+- **Android:** install the signed release APK. Elio asks only for photo and video access (including their location metadata) and network access.
+
+## Build
+
+Install Flutter stable (developed with 3.47.9), then:
+
+```powershell
+flutter pub get
+flutter analyze
+flutter test
+flutter build windows --release
+flutter build apk --release
+```
+
+- Release APK signing reads `android/key.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). The file and keystores are ignored by git; without the file a release build stops with an error instead of falling back to the debug key.
+- The Windows installer is built with Inno Setup 6: `ISCC windows\installer.iss`.
+- `linux/` exists from the Flutter template but is not built, tested or supported.
+
+## Security notes
+
+Device identities are per-install RSA keys with self-signed certificates, stored with `flutter_secure_storage`. The private key is exportable (Dart's TLS API takes key bytes), so this is encrypted platform storage, not hardware-backed. The certificates and keys in `test/fixtures/tls` are public test fixtures and must never be used outside tests.
+
+## Status
+
+Automated tests cover the protocol, Move safety and the USB pipeline. Real-device acceptance for the Android companion and Move is tracked in [RC1_CHECKLIST.md](RC1_CHECKLIST.md); results and reliability notes are in [RELIABILITY_REPORT.md](RELIABILITY_REPORT.md).
