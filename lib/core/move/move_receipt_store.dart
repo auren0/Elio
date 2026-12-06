@@ -42,11 +42,31 @@ class MoveJournalEntry {
       );
 }
 
+/// The journal could not be written or read back. Before the Trash request
+/// this stops the Move; the originals stay where they are.
+class MoveJournalException implements Exception {
+  const MoveJournalException(this.message, [this.cause]);
+  final String message;
+  final Object? cause;
+  @override
+  String toString() => 'MoveJournalException: $message${cause == null ? '' : ' ($cause)'}';
+}
+
 /// Durable, thread-safe store and replay guard for Move receipts and operations.
 class MoveReceiptStore {
   MoveReceiptStore({required this.storageFile});
 
+  /// Where the phone keeps its journal: app-private storage that survives
+  /// restarts (not the temp directory, which Android may clear).
+  static File fileIn(Directory appSupport) => File(
+    '${appSupport.path}${Platform.pathSeparator}move${Platform.pathSeparator}move_journal.json',
+  );
+
   final File storageFile;
+
+  /// Set when [init] found an unreadable journal. It was kept next to the
+  /// original as this file and an empty journal was started.
+  File? corruptJournalBackup;
   final Map<String, MoveJournalEntry> _entries = {};
   final Set<String> _consumedMoveOpIds = {};
   bool _initialized = false;
@@ -75,8 +95,21 @@ class MoveReceiptStore {
           }
         }
       }
-    } catch (_) {
-      // Stale or corrupted journal does not block operation
+    } catch (error) {
+      // Keep the unreadable journal for inspection instead of overwriting it.
+      _entries.clear();
+      _consumedMoveOpIds.clear();
+      final backup = File(
+        '${storageFile.path}.corrupt-${DateTime.now().millisecondsSinceEpoch}',
+      );
+      try {
+        corruptJournalBackup = await storageFile.rename(backup.path);
+      } catch (renameError) {
+        throw MoveJournalException(
+          'Move journal is unreadable and could not be set aside',
+          renameError,
+        );
+      }
     }
   }
 
@@ -192,10 +225,13 @@ class MoveReceiptStore {
         'entries': _entries.values.map((e) => e.toJson()).toList(),
       });
 
-      // Atomic write via temp file
+      // Atomic write: the temp file is flushed to the device (fsync) before
+      // it replaces the journal, so a crash leaves the old or the new one.
       final tempFile = File('${storageFile.path}.tmp');
       await tempFile.writeAsString(payload, flush: true);
       await tempFile.rename(storageFile.path);
-    } catch (_) {}
+    } catch (error) {
+      throw MoveJournalException('Move journal could not be saved', error);
+    }
   }
 }

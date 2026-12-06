@@ -45,6 +45,9 @@ class CompanionReceiverController extends ChangeNotifier {
   bool strictPerFileApproval;
   CompanionBatchApproval? currentBatchApproval;
 
+  /// Move receipts signed by this receiver, for the phone's re-check.
+  final issuedReceipts = MoveReceiptRegistry();
+
   ListenerPhase phase = ListenerPhase.stopped;
   String? address;
   int? port;
@@ -219,12 +222,15 @@ class CompanionReceiverController extends ChangeNotifier {
           },
           onItemStart: onItemStart,
           strictPerFileApproval: strictPerFileApproval,
+          issuedReceipts: issuedReceipts,
         );
         if (currentBatchApproval != null &&
             currentBatchApproval!.remainingCount == 0) {
           currentBatchApproval = null;
         }
         onReceipt?.call(receipt);
+      } on CompanionMoveCheckServed {
+        // A Move re-check was answered; no file was received.
       } on CompanionConnectionClosedEarly {
         // The sender's availability check (or a dropped link): no request was
         // made, so there is nothing to report.

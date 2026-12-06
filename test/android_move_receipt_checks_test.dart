@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:ui';
 
 import 'package:elio/core/move/android_move_foundation.dart';
-import 'package:elio/core/move/android_move_gate.dart';
 import 'package:elio/core/move/move_receipt.dart';
 import 'package:elio/core/move/move_receipt_store.dart';
 import 'package:elio/core/move/move_state.dart';
@@ -199,11 +198,7 @@ void main() {
         calls.add(call);
         return {'status': 'user_denied', 'items': <Object>[]};
       });
-      AndroidMoveTestGate.setTestMode(true);
-      addTearDown(() {
-        AndroidMoveTestGate.setTestMode(false);
-        messenger.setMockMethodCallHandler(channel, null);
-      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       // The receipt carries another name; it must not reach the bridge.
       final receipt = signedBy(
         'server',
@@ -220,6 +215,10 @@ void main() {
         actualPeerFingerprint: 'phone-fp',
         trustedReceiverCertificatePem: fixtureCertificate('server'),
         confirmBatchMoveWithUser: (_) async => true,
+        checkOnReceiver: (list) async => MoveReceiverCheck(
+          statuses: {for (final r in list) r.receiptId: 'ok'},
+          release: () async {},
+        ),
         isDryRun: false,
       );
       expect((calls.single.arguments as Map)['items'], [

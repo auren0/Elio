@@ -3,7 +3,6 @@ import 'package:basic_utils/basic_utils.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import 'android_move_gate.dart';
 import 'move_receipt.dart';
 import 'move_receipt_store.dart';
 import 'move_state.dart';
@@ -229,9 +228,6 @@ class AndroidMediaStoreNativeBackend implements AndroidMoveBackend {
     required List<SentMoveItem> items,
     required bool isDryRun,
   }) async {
-    // Security gate check
-    AndroidMoveTestGate.assertMoveAllowed(isDryRun: isDryRun);
-
     if (items.isEmpty) {
       return const AndroidMoveBatchExecutionResult(
         status: AndroidMoveBatchStatus.completed,
@@ -553,6 +549,38 @@ class AndroidMoveDryRunBackend implements AndroidMoveBackend {
 }
 
 /// Coordinates the end-to-end execution of safe Move operations for Android media items.
+/// What the receiving PC answered when asked, right before the Trash dialog,
+/// to re-hash its copies. While [release] has not been called the PC keeps
+/// every confirmed copy open so that nothing can change or delete it.
+class MoveReceiverCheck {
+  MoveReceiverCheck({required this.statuses, required this.release});
+
+  /// receiptId -> `ok`, `missing`, `changed`, `unavailable` or `unknown`.
+  final Map<String, String> statuses;
+  final Future<void> Function() release;
+}
+
+/// Why the PC check stopped a Move. [name] is the phone file name.
+class MoveReceiverCheckFailure {
+  const MoveReceiverCheckFailure(this.status, this.name);
+
+  /// One of the [MoveReceiverCheck.statuses] values, or `unreachable`.
+  final String status;
+  final String name;
+}
+
+/// What startup reconciliation found for an interrupted Move. Nothing is
+/// deleted or re-requested; MediaStore is only asked where each original is.
+class MoveReconcileSummary {
+  const MoveReconcileSummary({
+    this.trashed = const [],
+    this.retained = const [],
+    this.uncertain = const [],
+  });
+  final List<String> trashed, retained, uncertain;
+  bool get isEmpty => trashed.isEmpty && retained.isEmpty && uncertain.isEmpty;
+}
+
 class AndroidMoveCoordinator {
   AndroidMoveCoordinator({
     required this.backend,
@@ -573,6 +601,9 @@ class AndroidMoveCoordinator {
   /// Set when a receipt failed verification; nothing was dispatched then.
   MoveReceiptRejection? lastRejection;
   String? rejectedName;
+
+  /// Set when the PC re-check refused the batch; nothing was dispatched then.
+  MoveReceiverCheckFailure? lastReceiverCheckFailure;
 
   /// Executes Move for a single verified receipt.
   Future<MoveState> executeMove({
@@ -610,6 +641,8 @@ class AndroidMoveCoordinator {
     String? trustedReceiverCertificatePem,
     RSAPublicKey? trustedReceiverPublicKey,
     required Future<bool> Function(List<VerifiedCopyReceipt> receipts) confirmBatchMoveWithUser,
+    Future<MoveReceiverCheck> Function(List<VerifiedCopyReceipt> receipts)?
+    checkOnReceiver,
     bool isDryRun = true,
   }) async {
     final results = <String, MoveState>{};
@@ -617,20 +650,16 @@ class AndroidMoveCoordinator {
     lastItemErrors.clear();
     lastRejection = null;
     rejectedName = null;
+    lastReceiverCheckFailure = null;
 
     if (receipts.isEmpty) return results;
 
     debugPrint('[ELIO_MOVE] Coordinator: executeBatchMove started with ${receipts.length} receipt(s) (dryRun: $isDryRun)');
 
-    // Check activation gate if running real operation
-    if (!isDryRun) {
-      try {
-        AndroidMoveTestGate.assertMoveAllowed(isDryRun: isDryRun);
-      } catch (e) {
-        lastErrorReason = 'Developer test gate blocked Move: $e';
-        debugPrint('[ELIO_MOVE] Coordinator: Gate assertion failed: $e');
-        rethrow;
-      }
+    // A real Move with copies on another machine must have that machine
+    // re-check and hold them right before the Trash dialog.
+    if (!isDryRun && !verifyLocalDestination && checkOnReceiver == null) {
+      throw StateError('Move requires the receiving PC to re-check its copies');
     }
 
     final distinct =
@@ -750,6 +779,71 @@ class AndroidMoveCoordinator {
       return results;
     }
 
+    // Step 2b: The PC re-hashes every copy and keeps them locked until the
+    // Trash dialog is over. Any doubt keeps every original of the batch.
+    MoveReceiverCheck? hold;
+    if (checkOnReceiver != null) {
+      String failure = 'unreachable';
+      VerifiedCopyReceipt? failed = validReceipts.first;
+      try {
+        hold = await checkOnReceiver(validReceipts);
+        failed = null;
+        for (final receipt in validReceipts) {
+          final status = hold.statuses[receipt.receiptId] ?? 'unknown';
+          if (status != 'ok') {
+            failure = status;
+            failed = receipt;
+            break;
+          }
+        }
+      } catch (e) {
+        debugPrint('[ELIO_MOVE] Coordinator: PC re-check failed: $e');
+      }
+      if (failed != null) {
+        await _release(hold);
+        final name = expected[failed.receiptId]!.name;
+        lastReceiverCheckFailure = MoveReceiverCheckFailure(failure, name);
+        lastErrorReason = 'PC re-check refused "$name": $failure';
+        debugPrint('[ELIO_MOVE] Coordinator: $lastErrorReason');
+        for (final receipt in validReceipts) {
+          lastItemErrors[receipt.receiptId] = lastErrorReason!;
+          await receiptStore.updateState(
+            receipt.receiptId,
+            MoveState.sourceRetained,
+            reason: lastErrorReason,
+            isDryRun: isDryRun,
+          );
+          results[receipt.receiptId] = MoveState.sourceRetained;
+        }
+        return results;
+      }
+    }
+    try {
+      return await _authorizeAndDispatch(
+        validReceipts: validReceipts,
+        expected: expected,
+        results: results,
+        isDryRun: isDryRun,
+      );
+    } finally {
+      await _release(hold);
+    }
+  }
+
+  static Future<void> _release(MoveReceiverCheck? hold) async {
+    try {
+      await hold?.release();
+    } catch (e) {
+      debugPrint('[ELIO_MOVE] Coordinator: releasing the PC hold failed: $e');
+    }
+  }
+
+  Future<Map<String, MoveState>> _authorizeAndDispatch({
+    required List<VerifiedCopyReceipt> validReceipts,
+    required Map<String, SentMoveItem> expected,
+    required Map<String, MoveState> results,
+    required bool isDryRun,
+  }) async {
     // Step 3: Authorize deletion and transition to deletionRequested
     final authorizedReceipts = <VerifiedCopyReceipt>[];
     for (final receipt in validReceipts) {
@@ -892,8 +986,19 @@ class AndroidMoveCoordinator {
       return MoveState.sourceRetained;
     }
 
-    // If in deletionRequested or uncertain, query MediaStore to check if item was actually trashed
-    if (currentState == MoveState.deletionRequested || currentState == MoveState.uncertain) {
+    // Authorized: the request may or may not have left. Requested/uncertain:
+    // the system dialog may have run. Only MediaStore can tell.
+    if (currentState == MoveState.deletionAuthorized) {
+      await receiptStore.updateState(
+        receiptId,
+        MoveState.uncertain,
+        reason: 'Interrupted after authorization; checking MediaStore',
+        isDryRun: isDryRun,
+      );
+    }
+    if (currentState == MoveState.deletionAuthorized ||
+        currentState == MoveState.deletionRequested ||
+        currentState == MoveState.uncertain) {
       final status = await backend.queryItemStatus(
         entry.receipt.sourceUri,
         entry.receipt.sourceMediaId,
@@ -929,5 +1034,32 @@ class AndroidMoveCoordinator {
     }
 
     return currentState;
+  }
+
+  /// Settles every Move the journal left unfinished (app killed, phone
+  /// restarted). Never dispatches anything; see [reconcileUnfinishedMove].
+  Future<MoveReconcileSummary> reconcileAll({bool isDryRun = false}) async {
+    await receiptStore.init();
+    final trashed = <String>[], retained = <String>[], uncertain = <String>[];
+    for (final entry in receiptStore.getUnfinishedEntries()) {
+      final name = entry.receipt.sourceName;
+      final state = await reconcileUnfinishedMove(
+        receiptId: entry.receipt.receiptId,
+        isDryRun: isDryRun,
+      );
+      switch (state) {
+        case MoveState.moved || MoveState.dryRunSuccess:
+          trashed.add(name);
+        case MoveState.sourceRetained:
+          retained.add(name);
+        default:
+          uncertain.add(name);
+      }
+    }
+    return MoveReconcileSummary(
+      trashed: trashed,
+      retained: retained,
+      uncertain: uncertain,
+    );
   }
 }

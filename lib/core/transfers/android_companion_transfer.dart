@@ -4,10 +4,11 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 
 import '../move/move_receipt.dart';
 import 'companion_batch_manifest.dart';
+import 'destination_hold.dart';
 import 'file_integrity.dart';
 import 'network_transfer.dart';
 import 'receive_file.dart';
@@ -45,6 +46,82 @@ class CompanionPeerClosed extends FormatException {
 /// receiver availability check, or a phone that dropped out. Not an error.
 class CompanionConnectionClosedEarly implements Exception {
   const CompanionConnectionClosedEarly();
+}
+
+/// The connection was a Move re-check (see [AndroidCompanionTransfer.checkForMove])
+/// and has been answered. Not an error and not a received file.
+class CompanionMoveCheckServed implements Exception {
+  const CompanionMoveCheckServed();
+}
+
+/// How long the PC keeps re-checked copies locked waiting for the phone to
+/// finish its Trash dialog. Counted on a monotonic clock.
+const moveHoldTimeout = Duration(minutes: 10);
+
+/// Hashing up to 50 large videos can take minutes.
+const _moveCheckAnswerTimeout = Duration(minutes: 15);
+
+/// Move receipts this receiver signed while it has been running, so a phone
+/// can ask it to re-check exactly those copies and no other file on the PC.
+/// Kept only in memory: after a restart the PC answers `unknown` and the Move
+/// is refused (the originals stay on the phone).
+class MoveReceiptRegistry {
+  MoveReceiptRegistry({MonotonicClock? clock}) : _clock = clock ?? _processElapsed;
+
+  /// Receipts are valid for at most an hour; a little longer covers the check.
+  static const retention = Duration(minutes: 70);
+  static const _maxEntries = 5000;
+
+  final MonotonicClock _clock;
+  final _issued = <String, ({VerifiedCopyReceipt receipt, Duration at})>{};
+
+  void record(VerifiedCopyReceipt receipt) {
+    final now = _clock();
+    _issued.removeWhere((_, value) => now - value.at > retention);
+    if (_issued.length >= _maxEntries) _issued.remove(_issued.keys.first);
+    _issued[receipt.receiptId] = (receipt: receipt, at: now);
+  }
+
+  VerifiedCopyReceipt? lookup(String receiptId) {
+    final entry = _issued[receiptId];
+    if (entry == null || _clock() - entry.at > retention) return null;
+    return entry.receipt;
+  }
+}
+
+/// The phone's side of a Move re-check: the PC's verdict per receipt and,
+/// while every verdict is `ok`, an open connection that keeps the copies
+/// locked on the PC until [release].
+class MoveCheckSession {
+  MoveCheckSession._(this.statuses, this._socket);
+
+  /// receiptId -> `ok`, `missing`, `changed`, `unavailable` or `unknown`.
+  final Map<String, String> statuses;
+  SecureSocket? _socket;
+
+  bool get allOk => statuses.values.every((s) => s == 'ok');
+
+  /// Simulates the phone vanishing (app killed, Wi-Fi lost) during the hold.
+  @visibleForTesting
+  void dropWithoutRelease() {
+    _socket?.destroy();
+    _socket = null;
+  }
+
+  /// Tells the PC the Trash dialog is over and closes. Safe to call twice.
+  Future<void> release() async {
+    final socket = _socket;
+    _socket = null;
+    if (socket == null) return;
+    try {
+      socket.add(const [1]);
+      await socket.flush().timeout(const Duration(seconds: 5));
+    } catch (_) {
+      // The PC releases on disconnect as well.
+    } finally {
+      socket.destroy();
+    }
+  }
 }
 const _maxHeader = 128 * 1024;
 const _chunk = 64 * 1024;
@@ -436,6 +513,7 @@ class AndroidCompanionTransfer {
     void Function(CompanionBatchApproval)? onBatchApproved,
     void Function(CompanionItem)? onItemStart,
     bool strictPerFileApproval = false,
+    MoveReceiptRegistry? issuedReceipts,
   }) async {
     Directory? partialDirectory;
     try {
@@ -473,6 +551,16 @@ class AndroidCompanionTransfer {
       if (header is! Map<String, dynamic> ||
           header['challenge'] != base64.encode(challenge)) {
         throw const FormatException('Stale companion challenge');
+      }
+      if (header['type'] == 'moveCheck') {
+        await _serveMoveCheck(
+          socket: socket,
+          reader: reader,
+          header: header,
+          identity: identity,
+          issuedReceipts: issuedReceipts,
+        );
+        throw const CompanionMoveCheckServed();
       }
       final senderDeviceName = header['deviceName'] as String?;
       final item = CompanionItem.fromJson(header);
@@ -617,6 +705,7 @@ class AndroidCompanionTransfer {
           operationType: MoveOperationType.move,
           expiresAt: DateTime.now().millisecondsSinceEpoch + 3600000,
         );
+        issuedReceipts?.record(signedMoveReceipt);
       }
 
       socket.add([1]);
@@ -641,6 +730,171 @@ class AndroidCompanionTransfer {
       if (partialDirectory != null && await partialDirectory.exists()) {
         await partialDirectory.delete(recursive: true);
       }
+    }
+  }
+
+  /// PC side of the Move re-check. Only receipts this PC signed for this
+  /// paired phone are looked at. Each copy is opened so that nothing can
+  /// write, truncate, rename or delete it ([DestinationHold]), then hashed.
+  /// When all are intact the holds stay until the phone says the Trash dialog
+  /// is over, disconnects, or [moveHoldTimeout] passes.
+  static Future<void> _serveMoveCheck({
+    required SecureSocket socket,
+    required _Reader reader,
+    required Map<String, dynamic> header,
+    required TransferIdentity identity,
+    required MoveReceiptRegistry? issuedReceipts,
+  }) async {
+    final requested = header['receipts'];
+    if (requested is! List || requested.isEmpty || requested.length > 50) {
+      throw const FormatException('Invalid Move check request');
+    }
+    final holds = <DestinationHold>[];
+    try {
+      final results = <Map<String, String>>[];
+      for (final raw in requested) {
+        if (raw is! Map<String, dynamic> ||
+            raw['receiptId'] is! String ||
+            raw['sha256'] is! String ||
+            raw['size'] is! int) {
+          throw const FormatException('Invalid Move check request');
+        }
+        final id = raw['receiptId'] as String;
+        final issued = issuedReceipts?.lookup(id);
+        final String status;
+        if (issued == null || issued.peerFingerprint != identity.peerSha256) {
+          status = 'unknown';
+        } else if (issued.destinationSha256 != raw['sha256'] ||
+            issued.verifiedBytes != raw['size']) {
+          status = 'changed';
+        } else {
+          status = await _holdAndHash(issued, holds);
+        }
+        results.add({'receiptId': id, 'status': status});
+      }
+      final allOk = results.every((r) => r['status'] == 'ok');
+      debugPrint(
+        '[ELIO_NET] move check: ${results.length} copies, '
+        '${allOk ? 'all intact, held' : 'refused: ${results.map((r) => r['status']).join(',')}'}',
+      );
+      final answer = utf8.encode(jsonEncode({'results': results}));
+      socket.add((ByteData(4)..setUint32(0, answer.length)).buffer.asUint8List());
+      socket.add(answer);
+      await socket.flush().timeout(_timeout);
+      if (!allOk) return;
+      try {
+        await reader.exact(1, timeout: moveHoldTimeout);
+      } catch (_) {
+        // Disconnect or timeout: release as well.
+      }
+    } finally {
+      for (final hold in holds) {
+        hold.release();
+      }
+      if (holds.isNotEmpty) {
+        debugPrint('[ELIO_NET] move check: released ${holds.length} held copies');
+      }
+    }
+  }
+
+  static Future<String> _holdAndHash(
+    VerifiedCopyReceipt issued,
+    List<DestinationHold> holds,
+  ) async {
+    final file = File(issued.destinationPath);
+    final DestinationHold hold;
+    try {
+      hold = await DestinationHold.acquire(file.path);
+    } on FileSystemException {
+      return await file.exists() ? 'unavailable' : 'missing';
+    }
+    holds.add(hold);
+    try {
+      if (await file.length() != issued.verifiedBytes ||
+          await sha256File(file) != issued.destinationSha256) {
+        return 'changed';
+      }
+      return 'ok';
+    } on FileSystemException {
+      return 'unavailable';
+    }
+  }
+
+  /// Phone side of the Move re-check, run right before the Trash dialog.
+  /// Uses the same pinned mutual TLS as a transfer. A PC without this feature
+  /// closes the connection, which surfaces as [CompanionPeerClosed]
+  /// (`moveCheck`) and refuses the Move.
+  static Future<MoveCheckSession> checkForMove({
+    required String host,
+    required int port,
+    required TransferIdentity identity,
+    required String tlsServerName,
+    required List<VerifiedCopyReceipt> receipts,
+    CompanionCancellation? cancellation,
+  }) async {
+    final socket = await _openSecure(
+      host: host,
+      port: port,
+      identity: identity,
+      tlsServerName: tlsServerName,
+      cancellation: cancellation,
+    );
+    var keepOpen = false;
+    try {
+      cancellation?.attach(socket);
+      identity.verify(socket);
+      final reader = _Reader(socket);
+      final challenge = await reader.exact(
+        32,
+        timeout: _challengeTimeout,
+        stage: 'challenge',
+      );
+      final header = utf8.encode(
+        jsonEncode({
+          'challenge': base64.encode(challenge),
+          'type': 'moveCheck',
+          'receipts': [
+            for (final r in receipts)
+              {
+                'receiptId': r.receiptId,
+                'sha256': r.destinationSha256,
+                'size': r.verifiedBytes,
+              },
+          ],
+        }),
+      );
+      socket.add((ByteData(4)..setUint32(0, header.length)).buffer.asUint8List());
+      socket.add(header);
+      await socket.flush().timeout(_timeout);
+      final length = ByteData.sublistView(
+        await reader.exact(4, timeout: _moveCheckAnswerTimeout, stage: 'moveCheck'),
+      ).getUint32(0);
+      if (length == 0 || length > _maxHeader) {
+        throw const FormatException('Invalid Move check answer');
+      }
+      final answer = jsonDecode(
+        utf8.decode(await reader.exact(length, stage: 'moveCheck')),
+      );
+      final statuses = <String, String>{};
+      if (answer is Map<String, dynamic> && answer['results'] is List) {
+        for (final r in answer['results'] as List) {
+          if (r is Map<String, dynamic> &&
+              r['receiptId'] is String &&
+              r['status'] is String) {
+            statuses[r['receiptId'] as String] = r['status'] as String;
+          }
+        }
+      }
+      for (final r in receipts) {
+        statuses.putIfAbsent(r.receiptId, () => 'unknown');
+      }
+      final session = MoveCheckSession._(statuses, socket);
+      keepOpen = session.allOk;
+      if (!keepOpen) session._socket = null;
+      return session;
+    } finally {
+      cancellation?.detach();
+      if (!keepOpen) socket.destroy();
     }
   }
 

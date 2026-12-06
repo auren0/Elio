@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:elio/core/move/android_move_foundation.dart';
-import 'package:elio/core/move/android_move_gate.dart';
 import 'package:elio/core/security/device_identity.dart';
 import 'package:elio/core/security/trusted_devices.dart';
 import 'package:elio/core/transfers/android_companion_transfer.dart';
@@ -550,8 +549,6 @@ void main() {
         calls.add(call.method);
         return null;
       });
-      AndroidMoveTestGate.setTestMode(true);
-      addTearDown(() => AndroidMoveTestGate.setTestMode(false));
       tester.view.physicalSize = const Size(800, 6000);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -569,7 +566,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final button = find.byKey(const ValueKey('phone-test-move'));
+      final button = find.byKey(const ValueKey('phone-move'));
       await tester.ensureVisible(button);
       await tester.tap(button);
       await tester.pumpAndSettle();
@@ -587,7 +584,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.byKey(const ValueKey('confirm-dev-move-test-btn')),
+        find.byKey(const ValueKey('confirm-move-btn')),
         findsNothing,
       );
       expect(calls, isNot(contains('stage')));
@@ -596,19 +593,17 @@ void main() {
     testWidgets('50 files reach the confirmation dialog', (tester) async {
       await pressMove(tester, androidMoveMaxItems);
       expect(
-        find.byKey(const ValueKey('confirm-dev-move-test-btn')),
+        find.byKey(const ValueKey('confirm-move-btn')),
         findsOneWidget,
       );
     });
   });
 
-  group('Move test mode through the Developer Options menu', () {
+  group('Move without a developer mode', () {
     Future<void> open(WidgetTester tester, {required int picked}) async {
       tester.view.physicalSize = const Size(800, 6000);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
-      addTearDown(() => AndroidMoveTestGate.setTestMode(false));
-      AndroidMoveTestGate.setTestMode(false);
       await tester.pumpWidget(
         MaterialApp(
           home: AndroidCompanionScreen(
@@ -625,33 +620,42 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    Future<void> toggle(WidgetTester tester) async {
-      await tester.tap(find.byKey(const ValueKey('companion-dev-menu')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Enable Move Test Mode'));
-      await tester.pumpAndSettle();
-    }
-
-    testWidgets('menu item enables it and the Move panel appears', (
+    testWidgets('Move button shows as soon as something is selected; no developer menu', (
       tester,
     ) async {
       await open(tester, picked: 2);
-      expect(find.byKey(const ValueKey('phone-test-move')), findsNothing);
-      await toggle(tester);
-      expect(AndroidMoveTestGate.isTestModeEnabled, isTrue);
-      expect(find.byKey(const ValueKey('phone-test-move')), findsOneWidget);
-      await toggle(tester);
-      expect(AndroidMoveTestGate.isTestModeEnabled, isFalse);
-      expect(find.byKey(const ValueKey('phone-test-move')), findsNothing);
+      expect(find.byKey(const ValueKey('companion-dev-menu')), findsNothing);
+      expect(find.byKey(const ValueKey('phone-move')), findsOneWidget);
+      expect(find.text('Move to computer (2)'), findsOneWidget);
     });
 
-    testWidgets('with nothing selected the mode is on but no panel shows', (
+    testWidgets('nothing selected: no Move button', (tester) async {
+      await open(tester, picked: 0);
+      expect(find.byKey(const ValueKey('phone-move')), findsNothing);
+    });
+
+    testWidgets('confirmation explains Trash, copies and count; Cancel touches nothing', (
       tester,
     ) async {
-      await open(tester, picked: 0);
-      await toggle(tester);
-      expect(AndroidMoveTestGate.isTestModeEnabled, isTrue);
-      expect(find.byKey(const ValueKey('phone-test-move')), findsNothing);
+      const channel = MethodChannel('elio/android_companion');
+      final calls = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async {
+          calls.add(call.method);
+          return null;
+        },
+      );
+      await open(tester, picked: 3);
+      await tester.tap(find.byKey(const ValueKey('phone-move')));
+      await tester.pumpAndSettle();
+      expect(find.text('Move 3 originals to the computer?'), findsOneWidget);
+      expect(find.textContaining('Android Trash'), findsWidgets);
+      expect(find.textContaining('SHA-256'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(calls, isNot(contains('stage')));
+      expect(find.byKey(const ValueKey('confirm-move-btn')), findsNothing);
     });
   });
 
@@ -662,8 +666,6 @@ void main() {
       const MethodChannel('elio/android_companion'),
       (call) async => null,
     );
-    AndroidMoveTestGate.setTestMode(true);
-    addTearDown(() => AndroidMoveTestGate.setTestMode(false));
     // 365 px minus the dialog's 2 x 40 px inset leaves a 285 px dialog.
     tester.view.physicalSize = const Size(365, 6000);
     tester.view.devicePixelRatio = 1;
@@ -681,12 +683,12 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final button = find.byKey(const ValueKey('phone-test-move'));
+    final button = find.byKey(const ValueKey('phone-move'));
     await tester.ensureVisible(button);
     await tester.tap(button);
     await tester.pumpAndSettle();
     expect(
-      find.byKey(const ValueKey('confirm-dev-move-test-btn')),
+      find.byKey(const ValueKey('confirm-move-btn')),
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);

@@ -87,18 +87,14 @@ void main() {
       clientIdentity = await loadIdentity('client', 'server');
       serverCertPem = utf8.decode(await fixture('server.pem'));
 
-      AndroidMoveTestGate.setTestMode(false);
     });
 
     tearDown(() async {
-      AndroidMoveTestGate.setTestMode(false);
       if (await root.exists()) await root.delete(recursive: true);
     });
 
     test('1. Full E2E Move: Copy -> Windows Destination Verify -> Signed Receipt -> Phone MediaStore Trash', () async {
       // Step 1 & 2: Test media selected and test mode enabled
-      AndroidMoveTestGate.setTestMode(true);
-      expect(AndroidMoveTestGate.isTestModeEnabled, isTrue);
 
       final testBytes = List<int>.generate(2048, (i) => (i * 7) % 256);
       final sourceFile = File('${root.path}/test_source.jpg')..writeAsBytesSync(testBytes);
@@ -503,16 +499,24 @@ void main() {
       expect(store.entries[receipt.receiptId]!.stateMachine.current, MoveState.sourceRetained);
     });
 
-    test('9. Critical check: Test gate is disabled by default and blocks unapproved operations', () {
-      expect(AndroidMoveTestGate.isTestModeEnabled, isFalse);
+    test('9. Gate: Move is a regular Android feature; iPhone is refused', () {
       expect(
-        () => AndroidMoveTestGate.assertMoveAllowed(isDryRun: false),
-        throwsStateError,
+        () => MoveGate.assertMoveAllowed(MoveSourcePlatform.android),
+        returnsNormally,
+      );
+      expect(
+        () => MoveGate.assertMoveAllowed(MoveSourcePlatform.iphone),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('not available for iPhone'),
+          ),
+        ),
       );
     });
 
     test('10. Physical-device fix: Remote Windows destination path is not opened locally on Android, but validated via signed receipt', () async {
-      AndroidMoveTestGate.setTestMode(true);
 
       // Construct a signed receipt pointing to an inaccessible Windows filesystem path
       const remoteWindowsPath = r'C:\Users\Desktop\WindowsDestination\IMG_2024.jpg';
@@ -564,7 +568,6 @@ void main() {
     });
 
     test('11. Missing receipt: When no receipt is returned, Move cannot be authorized', () async {
-      AndroidMoveTestGate.setTestMode(true);
       final store = MoveReceiptStore(storageFile: storeFile);
       final backend = AndroidMoveDryRunBackend(simulatedOutcome: AndroidMoveOutcome.success);
       final coordinator = AndroidMoveCoordinator(backend: backend, receiptStore: store);
@@ -584,7 +587,6 @@ void main() {
     });
 
     test('12. User cancellation in system dialog preserves source item as sourceRetained', () async {
-      AndroidMoveTestGate.setTestMode(true);
       final receipt = VerifiedCopyReceipt.createSigned(
         receiptId: 'rc-user-cancel-1',
         transferId: 'tx-cancel-1',
@@ -631,7 +633,6 @@ void main() {
     });
 
     test('13. MediaStore source mismatch (generation changed) aborts Move and retains original', () async {
-      AndroidMoveTestGate.setTestMode(true);
       final receipt = VerifiedCopyReceipt.createSigned(
         receiptId: 'rc-gen-changed-1',
         transferId: 'tx-gen-1',
@@ -681,7 +682,6 @@ void main() {
     });
 
     test('14. Native backend failure records MoveState.failed and retains source', () async {
-      AndroidMoveTestGate.setTestMode(true);
       final receipt = VerifiedCopyReceipt.createSigned(
         receiptId: 'rc-err-1',
         transferId: 'tx-err-1',

@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:basic_utils/basic_utils.dart';
 import 'package:crypto/crypto.dart';
 import 'package:elio/core/move/android_move_foundation.dart';
-import 'package:elio/core/move/android_move_gate.dart';
 import 'package:elio/core/move/move_receipt.dart';
 import 'package:elio/core/move/move_receipt_store.dart';
 import 'package:elio/core/move/move_state.dart';
@@ -36,12 +35,9 @@ void main() {
       receiverPrivateKey = keyPair.privateKey as RSAPrivateKey;
       receiverPublicKey = keyPair.publicKey as RSAPublicKey;
 
-      // Ensure test gate is reset to false before each test
-      AndroidMoveTestGate.setTestMode(false);
     });
 
     tearDown(() async {
-      AndroidMoveTestGate.setTestMode(false);
       if (await tempDir.exists()) await tempDir.delete(recursive: true);
     });
 
@@ -365,22 +361,25 @@ void main() {
       expect(store.entries[receipt.receiptId]!.stateMachine.current, MoveState.dryRunSuccess);
     });
 
-    test('14. Test gate enforcement: blocks real Move when test mode is disabled', () async {
-      expect(AndroidMoveTestGate.isTestModeEnabled, isFalse);
-
-      // Attempting real move when test mode is off throws StateError
-      expect(
-        () => AndroidMoveTestGate.assertMoveAllowed(isDryRun: false),
+    test('14. A real Move with copies on a PC cannot skip the PC re-check', () async {
+      final store = MoveReceiptStore(storageFile: File('${tempDir.path}/gate.json'));
+      final coordinator = AndroidMoveCoordinator(
+        backend: AndroidMoveDryRunBackend(),
+        receiptStore: store,
+      );
+      final receipt = makeSignedReceipt();
+      await expectLater(
+        coordinator.executeBatchMove(
+          receipts: [receipt],
+          sentItems: [sentFor(receipt)],
+          actualPeerFingerprint: receipt.peerFingerprint,
+          trustedReceiverPublicKey: receiverPublicKey,
+          confirmBatchMoveWithUser: (_) async => true,
+          isDryRun: false,
+        ),
         throwsStateError,
       );
-
-      // Dry run is always permitted regardless of test gate
-      expect(() => AndroidMoveTestGate.assertMoveAllowed(isDryRun: true), returnsNormally);
-
-      // Enabling test mode allows execution
-      AndroidMoveTestGate.setTestMode(true);
-      expect(AndroidMoveTestGate.isTestModeEnabled, isTrue);
-      expect(() => AndroidMoveTestGate.assertMoveAllowed(isDryRun: false), returnsNormally);
+      expect(store.entries, isEmpty);
     });
 
     test('15. DryRunBackend security: strictly rejects real deletion requests', () async {

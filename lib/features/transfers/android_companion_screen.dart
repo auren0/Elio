@@ -5,9 +5,9 @@ import 'package:file_picker/file_picker.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../../core/move/android_move_foundation.dart';
-import '../../core/move/android_move_gate.dart';
 import '../../core/move/move_receipt.dart';
 import '../../core/move/move_receipt_store.dart';
 import '../../core/move/move_state.dart';
@@ -52,6 +52,21 @@ String moveRejectionTemplate(MoveReceiptRejection rejection) =>
       MoveReceiptRejection.invalid =>
         'Move blocked: the receipt for "{name}" is expired or invalid. All originals are kept on the phone.',
     };
+
+/// Message shown when the computer's re-check stops a Move.
+@visibleForTesting
+String moveCheckTemplate(String status) => switch (status) {
+  'missing' =>
+    'Move stopped: "{name}" is no longer on the computer. All originals are kept on the phone.',
+  'changed' =>
+    'Move stopped: "{name}" was changed on the computer after copying. All originals are kept on the phone.',
+  'unavailable' =>
+    'Move stopped: the computer cannot open "{name}" (another program may be using it). All originals are kept on the phone.',
+  'unknown' =>
+    'Move stopped: the computer no longer knows the copy of "{name}" (receiving was restarted). Copy again; all originals are kept on the phone.',
+  _ =>
+    'Move stopped: the computer could not re-check "{name}" (not reachable, or Elio on the computer is outdated). All originals are kept on the phone.',
+};
 
 class AndroidCompanionScreen extends StatefulWidget {
   const AndroidCompanionScreen({
@@ -135,7 +150,51 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
   }
 
   Future<void> _initialize() async {
+    if (Platform.isAndroid) unawaited(_reconcileInterruptedMove());
     await Future.wait([_loadCertificate(), refreshAddresses(), loadPeers()]);
+  }
+
+  MoveReceiptStore? _journal;
+
+  /// The Move journal lives in app-private storage and survives restarts.
+  Future<MoveReceiptStore> _moveJournal() async => _journal ??= MoveReceiptStore(
+    storageFile: MoveReceiptStore.fileIn(await getApplicationSupportDirectory()),
+  );
+
+  /// After a crash or restart in the middle of a Move, asks MediaStore where
+  /// each original is and tells the user. Never deletes or re-requests.
+  Future<void> _reconcileInterruptedMove() async {
+    _UiMessage? note;
+    try {
+      final store = await _moveJournal();
+      await store.init();
+      final summary = await AndroidMoveCoordinator(
+        backend: AndroidMediaStoreNativeBackend(),
+        receiptStore: store,
+      ).reconcileAll(isDryRun: false);
+      if (store.corruptJournalBackup != null) {
+        note = _UiMessage(
+          'The Move journal was unreadable and was kept as {path}. Check the gallery and the Android Trash.',
+          {'path': store.corruptJournalBackup!.path},
+        );
+      } else if (!summary.isEmpty) {
+        note = _UiMessage(
+          'An interrupted Move was checked: {trashed} in the Android Trash, {retained} still on the phone, {uncertain} unclear. Nothing was deleted automatically.',
+          {
+            'trashed': '${summary.trashed.length}',
+            'retained': '${summary.retained.length}',
+            'uncertain': '${summary.uncertain.length}',
+          },
+        );
+      }
+    } catch (error) {
+      debugPrint('[ELIO_MOVE] Reconciliation failed: $error');
+      note = _UiMessage(
+        'Could not check an interrupted Move: {error}',
+        {'error': '$error'},
+      );
+    }
+    if (note != null && mounted) setState(() => phoneStatus = note);
   }
 
   Future<void> _loadCertificate() async {
@@ -1121,9 +1180,8 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
         t.state == CompanionTransferState.verifying;
   }
 
-  Future<void> _startTestMoveFlow() async {
+  Future<void> _startMoveFlow() async {
     if (picked.isEmpty) return;
-    if (!AndroidMoveTestGate.isTestModeEnabled) return;
     if (picked.length > androidMoveMaxItems) {
       setState(() {
         phoneStatus = _UiMessage(
@@ -1133,15 +1191,23 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
       });
       return;
     }
-
+    final computer =
+        peer?.deviceName ?? peer?.displayNameOrFallback ?? context.tr('the computer');
+    final count = '${picked.length}';
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Row(
           children: [
-            Icon(FluentIcons.warning_24_regular, color: Colors.amber.shade800),
+            const Icon(FluentIcons.arrow_move_24_regular),
             const SizedBox(width: 8),
-            const Expanded(child: Text('Developer Move Test')),
+            Expanded(
+              child: Text(
+                ctx.trf('Move {count} originals to the computer?', {
+                  'count': count,
+                }),
+              ),
+            ),
           ],
         ),
         content: Column(
@@ -1149,28 +1215,39 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Selected: ${picked.length} item(s) for Android Move testing.',
-              style: const TextStyle(fontWeight: FontWeight.bold),
+              ctx.trf(
+                'Elio copies {count} file(s) to {computer} and checks every copy (SHA-256).',
+                {'count': count, 'computer': computer},
+              ),
             ),
             const SizedBox(height: 8),
-            const Text(AndroidMoveTestGate.testDisclaimer),
+            Text(
+              ctx.tr(
+                'Right before Android asks you, the computer checks the copies again and locks them so they cannot change.',
+              ),
+            ),
             const SizedBox(height: 8),
-            const Text(
-              'Ensure these are disposable test files. Android will display a system confirmation dialog.',
-              style: TextStyle(fontStyle: FontStyle.italic),
+            Text(
+              ctx.tr(
+                'Android then shows its own dialog. If you allow it, the originals go to the Android Trash, where they can be restored for 30 days. Nothing is deleted permanently.',
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              ctx.tr('If anything fails, all originals stay on the phone.'),
+              style: const TextStyle(fontWeight: FontWeight.bold),
             ),
           ],
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
+            child: Text(ctx.tr('Cancel')),
           ),
           FilledButton(
-            key: const ValueKey('confirm-dev-move-test-btn'),
-            style: FilledButton.styleFrom(backgroundColor: Colors.amber.shade800),
+            key: const ValueKey('confirm-move-btn'),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Proceed to Move Test'),
+            child: Text(ctx.tr('Move')),
           ),
         ],
       ),
@@ -1182,21 +1259,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
   }
 
   Future<void> _executeMoveBatch() async {
-    debugPrint('[ELIO_MOVE] Stage: TestMoveInitiated | Item count: ${picked.length}');
-    try {
-      AndroidMoveTestGate.assertMoveAllowed(isDryRun: false);
-    } catch (e) {
-      debugPrint('[ELIO_MOVE] Developer test gate blocked: $e');
-      if (mounted) {
-        setState(() {
-          phoneStatus = _UiMessage(
-            'Move blocked: developer test gate disabled ({error}).',
-            {'error': '$e'},
-          );
-        });
-      }
-      return;
-    }
+    debugPrint('[ELIO_MOVE] Stage: MoveInitiated | Item count: ${picked.length}');
 
     final receiverPeer = peer;
     if (receiverPeer == null) {
@@ -1247,10 +1310,7 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
       return;
     }
 
-    final tempDir = await Directory.systemTemp.createTemp('elio_move_journal_');
-    final store = MoveReceiptStore(
-      storageFile: File('${tempDir.path}/move_journal.json'),
-    );
+    final store = await _moveJournal();
     final backend = AndroidMediaStoreNativeBackend();
     final coordinator = AndroidMoveCoordinator(
       backend: backend,
@@ -1263,15 +1323,49 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
     });
 
     debugPrint('[ELIO_MOVE] Stage: BatchMoveStarting | Coordinator executing with ${receipts.length} receipt(s)');
-    final moveResults = await coordinator.executeBatchMove(
-      receipts: receipts,
-      sentItems: sentItems,
-      actualPeerFingerprint: fingerprint ?? '',
-      actualReceiverFingerprint: receiverPeer.fingerprint,
-      trustedReceiverCertificatePem: receiverPeer.certificate,
-      confirmBatchMoveWithUser: (_) async => true,
-      isDryRun: false,
-    );
+    final Map<String, MoveState> moveResults;
+    try {
+      moveResults = await coordinator.executeBatchMove(
+        receipts: receipts,
+        sentItems: sentItems,
+        actualPeerFingerprint: fingerprint ?? '',
+        actualReceiverFingerprint: receiverPeer.fingerprint,
+        trustedReceiverCertificatePem: receiverPeer.certificate,
+        confirmBatchMoveWithUser: (_) async => true,
+        checkOnReceiver: (list) async {
+          if (mounted) {
+            setState(
+              () => phoneStatus = const _UiMessage(
+                'The computer is re-checking the copies…',
+              ),
+            );
+          }
+          final session = await AndroidCompanionTransfer.checkForMove(
+            host: host.text.trim(),
+            port: portNumber,
+            identity: await identity(),
+            tlsServerName: receiverPeer.dnsName,
+            receipts: list,
+          );
+          return MoveReceiverCheck(
+            statuses: session.statuses,
+            release: session.release,
+          );
+        },
+        isDryRun: false,
+      );
+    } catch (error) {
+      debugPrint('[ELIO_MOVE] Move stopped: $error');
+      if (mounted) {
+        setState(
+          () => phoneStatus = _UiMessage(
+            'Move stopped: {error}. Check the gallery and the Android Trash before trying again.',
+            {'error': '$error'},
+          ),
+        );
+      }
+      return;
+    }
 
     final trashedCount = moveResults.values.where((s) => s == MoveState.moved).length;
     final retainedCount = moveResults.values.where((s) => s == MoveState.sourceRetained).length;
@@ -1283,7 +1377,12 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
     if (mounted) {
       setState(() {
         final rejection = coordinator.lastRejection;
-        if (rejection != null) {
+        final check = coordinator.lastReceiverCheckFailure;
+        if (check != null) {
+          phoneStatus = _UiMessage(moveCheckTemplate(check.status), {
+            'name': check.name,
+          });
+        } else if (rejection != null) {
           phoneStatus = _UiMessage(moveRejectionTemplate(rejection), {
             'name': coordinator.rejectedName ?? '',
           });
@@ -1444,55 +1543,6 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
             icon: const Icon(FluentIcons.history_24_regular),
             tooltip: context.tr('Transfer history'),
             onPressed: () => CompanionTransferHistoryScreen.push(context),
-          ),
-          PopupMenuButton<String>(
-            key: const ValueKey('companion-dev-menu'),
-            icon: Icon(
-              AndroidMoveTestGate.isTestModeEnabled
-                  ? FluentIcons.developer_board_24_filled
-                  : FluentIcons.developer_board_24_regular,
-              color: AndroidMoveTestGate.isTestModeEnabled ? Colors.amber.shade700 : null,
-            ),
-            tooltip: 'Developer Options',
-            onSelected: (value) {
-              if (value == 'toggle_move_test') {
-                try {
-                  setState(() {
-                    AndroidMoveTestGate.setTestMode(!AndroidMoveTestGate.isTestModeEnabled);
-                  });
-                } on StateError {
-                  // The gate refuses test mode in release builds; say so
-                  // instead of leaving the menu item looking dead.
-                  setState(
-                    () => phoneStatus = const _UiMessage(
-                      'Move test mode exists only in debug builds. This is a release build, so it cannot be enabled.',
-                    ),
-                  );
-                }
-              }
-            },
-            itemBuilder: (context) => [
-              PopupMenuItem(
-                value: 'toggle_move_test',
-                child: Row(
-                  children: [
-                    Icon(
-                      AndroidMoveTestGate.isTestModeEnabled
-                          ? FluentIcons.checkbox_checked_24_filled
-                          : FluentIcons.checkbox_unchecked_24_regular,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 8),
-                    const Flexible(
-                      child: Text(
-                        'Enable Move Test Mode',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
           ),
         ],
       ),
@@ -2127,62 +2177,29 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
                             label: Text(context.tr('Copy selected originals')),
                           ),
                         ),
-                        if (AndroidMoveTestGate.isTestModeEnabled && picked.isNotEmpty) ...[
+                        if (picked.isNotEmpty) ...[
                           const SizedBox(height: 12),
-                          Container(
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: Colors.amber.withValues(alpha: 0.12),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: Colors.amber.shade700),
+                          SizedBox(
+                            height: 48,
+                            child: OutlinedButton.icon(
+                              key: const ValueKey('phone-move'),
+                              onPressed: sending || portError != null
+                                  ? null
+                                  : _startMoveFlow,
+                              icon: const Icon(FluentIcons.arrow_move_24_regular),
+                              label: Text(
+                                context.trf('Move to computer ({count})', {
+                                  'count': '${picked.length}',
+                                }),
+                              ),
                             ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      FluentIcons.warning_24_regular,
-                                      color: Colors.amber.shade800,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        context.tr(
-                                          'Developer Test Mode: Move (Trash Source)',
-                                        ),
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          color: Colors.amber.shade900,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  AndroidMoveTestGate.testDisclaimer,
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                                const SizedBox(height: 10),
-                                OutlinedButton.icon(
-                                  key: const ValueKey('phone-test-move'),
-                                  onPressed: sending || portError != null
-                                      ? null
-                                      : _startTestMoveFlow,
-                                  icon: const Icon(FluentIcons.arrow_move_24_regular),
-                                  label: Text(
-                                    context.trf(
-                                      'Test Move ({count} disposable files)',
-                                      {'count': '${picked.length}'},
-                                    ),
-                                  ),
-                                  style: OutlinedButton.styleFrom(
-                                    foregroundColor: Colors.amber.shade900,
-                                  ),
-                                ),
-                              ],
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            context.tr(
+                              'Move sends originals to the Android Trash only after the computer has verified and locked the copies.',
                             ),
+                            style: Theme.of(context).textTheme.bodySmall,
                           ),
                         ],
                         if (tracker != null) ...[
