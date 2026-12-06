@@ -75,12 +75,25 @@ static HRESULT VideoThumbnail(IStream* input, ComPtr<IStream>& output) {
     if (SUCCEEDED(hr)) hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height);
     if (SUCCEEDED(hr) && (!width || !height || static_cast<UINT64>(width) * height > 20000000ULL)) hr = E_FAIL;
     ComPtr<IMFSample> sample;
+    DWORD readFlags = 0;
     for (int i = 0; SUCCEEDED(hr) && i < 60 && !sample; ++i) {
       DWORD flags = 0;
       hr = reader->ReadSample(videoStream, 0, nullptr, &flags, nullptr, &sample);
+      readFlags |= flags;
       if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
     }
     if (SUCCEEDED(hr) && !sample) hr = E_FAIL;
+    // Decoders often pad the coded size to the macroblock grid (1364 -> 1376)
+    // after the first sample. Layout and stride must come from the new type,
+    // otherwise rows are read at the wrong pitch and the frame is sheared.
+    const bool typeChanged = (readFlags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0;
+    if (SUCCEEDED(hr) && typeChanged) {
+      ComPtr<IMFMediaType> current;
+      hr = reader->GetCurrentMediaType(videoStream, &current);
+      if (SUCCEEDED(hr)) hr = MFGetAttributeSize(current.Get(), MF_MT_FRAME_SIZE, &width, &height);
+      if (SUCCEEDED(hr) && (!width || !height || static_cast<UINT64>(width) * height > 20000000ULL)) hr = E_FAIL;
+      if (SUCCEEDED(hr)) type = current;
+    }
     ComPtr<IMFMediaBuffer> buffer;
     if (SUCCEEDED(hr)) hr = sample->ConvertToContiguousBuffer(&buffer);
     BYTE* pixels = nullptr;
@@ -110,6 +123,13 @@ static HRESULT VideoThumbnail(IStream* input, ComPtr<IStream>& output) {
         else pixels = allocation + static_cast<size_t>(offset);
       }
     }
+    if (SUCCEEDED(hr) && typeChanged) {
+      UINT32 rawStride = 0;
+      if (SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)) &&
+          static_cast<LONG>(rawStride) != 0) {
+        pitch = static_cast<LONG>(rawStride);
+      }
+    }
     std::vector<BYTE> packed;
     if (SUCCEEDED(hr)) {
       const auto base = reinterpret_cast<uintptr_t>(allocation);
@@ -126,12 +146,44 @@ static HRESULT VideoThumbnail(IStream* input, ComPtr<IStream>& output) {
     if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
     ComPtr<IWICBitmap> bitmap;
     if (SUCCEEDED(hr)) hr = factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGR, width * 4, static_cast<UINT>(packed.size()), packed.data(), &bitmap);
+    // Show only the display aperture (drops codec padding) and apply the
+    // rotation recorded in the file, as a player would.
+    ComPtr<IWICBitmapSource> source = bitmap;
+    UINT srcWidth = width, srcHeight = height;
+    MFVideoArea area{};
+    if (SUCCEEDED(hr) && SUCCEEDED(type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), nullptr))) {
+      const UINT x = static_cast<UINT>(std::max<LONG>(0, area.OffsetX.value));
+      const UINT y = static_cast<UINT>(std::max<LONG>(0, area.OffsetY.value));
+      const UINT w = static_cast<UINT>(std::max<LONG>(0, area.Area.cx));
+      const UINT h = static_cast<UINT>(std::max<LONG>(0, area.Area.cy));
+      if (w && h && x + w <= width && y + h <= height && (w != width || h != height)) {
+        ComPtr<IWICBitmap> clipped;
+        if (SUCCEEDED(factory->CreateBitmapFromSourceRect(bitmap.Get(), x, y, w, h, &clipped))) {
+          source = clipped;
+          srcWidth = w;
+          srcHeight = h;
+        }
+      }
+    }
+    UINT32 rotation = 0;
+    if (SUCCEEDED(hr)) type->GetUINT32(MF_MT_VIDEO_ROTATION, &rotation);
+    if (SUCCEEDED(hr) && (rotation == 90 || rotation == 180 || rotation == 270)) {
+      ComPtr<IWICBitmapFlipRotator> rotator;
+      hr = factory->CreateBitmapFlipRotator(&rotator);
+      if (SUCCEEDED(hr)) {
+        hr = rotator->Initialize(source.Get(), rotation == 90 ? WICBitmapTransformRotate90 : rotation == 180 ? WICBitmapTransformRotate180 : WICBitmapTransformRotate270);
+      }
+      if (SUCCEEDED(hr)) {
+        source = rotator;
+        if (rotation != 180) std::swap(srcWidth, srcHeight);
+      }
+    }
     ComPtr<IWICBitmapScaler> scaler;
     if (SUCCEEDED(hr)) hr = factory->CreateBitmapScaler(&scaler);
-    const double scale = width && height ? std::min(1.0, 256.0 / std::max(width, height)) : 1.0;
-    const UINT outWidth = std::max<UINT>(1, static_cast<UINT>(width * scale));
-    const UINT outHeight = std::max<UINT>(1, static_cast<UINT>(height * scale));
-    if (SUCCEEDED(hr)) hr = scaler->Initialize(bitmap.Get(), outWidth, outHeight, WICBitmapInterpolationModeFant);
+    const double scale = srcWidth && srcHeight ? std::min(1.0, 256.0 / std::max(srcWidth, srcHeight)) : 1.0;
+    const UINT outWidth = std::max<UINT>(1, static_cast<UINT>(srcWidth * scale));
+    const UINT outHeight = std::max<UINT>(1, static_cast<UINT>(srcHeight * scale));
+    if (SUCCEEDED(hr)) hr = scaler->Initialize(source.Get(), outWidth, outHeight, WICBitmapInterpolationModeFant);
     if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(nullptr, TRUE, &output);
     ComPtr<IWICBitmapEncoder> encoder;
     if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder);
