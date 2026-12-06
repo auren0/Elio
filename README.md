@@ -1,4 +1,10 @@
-# Elio
+[English](README.md) | [Русский](README.ru.md)
+
+<p align="center"><img src="docs/assets/icon.png" alt="Elio icon" width="128"></p>
+<h1 align="center">Elio</h1>
+<p align="center">Private photo and video transfer from your phone to your PC, with no cloud.</p>
+
+---
 
 Elio transfers photos and videos from a phone to a Windows PC privately, without any cloud. Version 1.0.0 targets Windows and Android.
 
@@ -6,6 +12,7 @@ Elio transfers photos and videos from a phone to a Windows PC privately, without
 | --- | --- |
 | Windows (x64) | Receiver, USB gallery and copier |
 | Android 11+ (API 30) | Companion that sends from the phone |
+| iPhone | Source for USB Copy only (no app on the phone) |
 
 Android application ID: `io.github.auren0.elio` (changed from the development ID `com.example.elio`; this is a new app to Android, so the old build is not updated and **devices must be paired again**).
 
