@@ -16,7 +16,7 @@ Elio transfers photos and videos from a phone to a Windows PC privately, without
 
 Android application ID: `io.github.auren0.elio` (changed from the development ID `com.example.elio`; this is a new app to Android, so the old build is not updated and **devices must be paired again**).
 
-<!-- Uncomment after adding the files listed in docs/screenshots/README.md.
+Uncomment after adding the files listed in docs/screenshots/README.md.
 ## Screenshots
 
 <table align="center">
@@ -29,7 +29,7 @@ Android application ID: `io.github.auren0.elio` (changed from the development ID
     <td align="center"><img src="docs/screenshots/move-dialog.png" alt="Move confirmation" width="300"><br>Move confirmation</td>
   </tr>
 </table>
--->
+
 
 ## Ways to transfer
 
