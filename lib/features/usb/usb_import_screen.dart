@@ -55,7 +55,8 @@ class _ThumbnailCache {
   _ThumbnailCache(this.onError, {this.onDecodeError});
   static const _maxCacheEntries = 256;
   static const _maxWaiting = 64;
-  static const _maxConcurrent = 3;
+  static const _idleConcurrent = 3;
+  static const _scanConcurrent = 2;
   static const _retryDelays = [
     Duration(milliseconds: 40),
     Duration(milliseconds: 100),
@@ -70,6 +71,16 @@ class _ThumbnailCache {
   int _active = 0;
   int _generation = 0;
   final revision = ValueNotifier<int>(0);
+
+  /// Bumped when queued work was dropped (suspend) and then allowed again, so
+  /// tiles that were told "no thumbnail yet" ask again.
+  final epoch = ValueNotifier<int>(0);
+
+  /// While a device scan is running, thumbnails still load, but with fewer
+  /// parallel device sessions so the scan itself is not starved.
+  bool scanning = false;
+  int get _maxConcurrent => scanning ? _scanConcurrent : _idleConcurrent;
+  final _done = <String>{};
   final _loaded = <String>{}, _unavailable = <String>{}, _failed = <String>{};
   int get loaded => _loaded.length;
   int get unavailable => _unavailable.length;
@@ -85,16 +96,35 @@ class _ThumbnailCache {
   }
 
   bool _suspended = false;
+
+  String _keyFor(UsbDevice device, UsbMedia item) =>
+      DiskThumbnailCache.key(device, item) ??
+      '${device.id}\u0000${item.id}\u0000${item.size}\u0000${item.modified}';
+
+  /// A tile left the screen: drop its request if it has not started yet so the
+  /// slots go to what is visible now.
+  void release(UsbDevice device, UsbMedia item) {
+    final key = _keyFor(device, item);
+    final index = _waiting.indexWhere((w) => w.key == key);
+    if (index < 0) return;
+    final waiter = _waiting.removeAt(index);
+    _cache.remove(key);
+    _inFlight.remove(key);
+    if (!waiter.gate.isCompleted) waiter.gate.complete(false);
+  }
+
   Future<Uint8List?> get(
     UsbMediaProvider provider,
     UsbDevice device,
     UsbMedia item,
   ) {
-    if (_suspended) return Future.value(null);
     final diskKey = DiskThumbnailCache.key(device, item);
-    final key =
-        diskKey ??
-        '${device.id}\u0000${item.id}\u0000${item.size}\u0000${item.modified}';
+    final key = _keyFor(device, item);
+    if (_suspended) {
+      // Finished thumbnails stay on screen while the device is busy elsewhere.
+      final ready = _cache[key];
+      return ready != null && _done.contains(key) ? ready : Future.value(null);
+    }
     final ongoing = _inFlight[key];
     if (ongoing != null) {
       // Promote already-queued visible item to the front of the dispatch stack.
@@ -116,7 +146,11 @@ class _ThumbnailCache {
       if (identical(_inFlight[key], future)) _inFlight.remove(key);
     });
     _cache[key] = future;
-    if (_cache.length > _maxCacheEntries) _cache.remove(_cache.keys.first);
+    if (_cache.length > _maxCacheEntries) {
+      final oldest = _cache.keys.first;
+      _cache.remove(oldest);
+      _done.remove(oldest);
+    }
     return future;
   }
 
@@ -153,6 +187,7 @@ class _ThumbnailCache {
       while (_waiting.length >= _maxWaiting) {
         final evicted = _waiting.removeAt(0);
         _cache.remove(evicted.key);
+        _done.remove(evicted.key);
         _inFlight.remove(evicted.key);
         if (!evicted.gate.isCompleted) evicted.gate.complete(false);
       }
@@ -179,6 +214,7 @@ class _ThumbnailCache {
               final codec = await ui.instantiateImageCodec(cached);
               codec.dispose();
               _record(item.id, generation, _loaded);
+              _done.add(key);
               return cached;
             } catch (error) {
               debugPrint('Invalid cached thumbnail: $error');
@@ -250,6 +286,7 @@ class _ThumbnailCache {
       } else {
         _record(item.id, generation, _unavailable);
       }
+      if (bytes != null) _done.add(key);
       return bytes;
     } finally {
       while (_waiting.isNotEmpty) {
@@ -275,6 +312,7 @@ class _ThumbnailCache {
     _waiting.clear();
     _active = 0;
     _cache.clear();
+    _done.clear();
     _inFlight.clear();
     _loaded.clear();
     _unavailable.clear();
@@ -284,14 +322,102 @@ class _ThumbnailCache {
   void dispose() {
     clear();
     revision.dispose();
+    epoch.dispose();
   }
 
+  /// Stops queued and running requests but keeps finished thumbnails, so the
+  /// grid does not go blank while an import or the viewer uses the device.
   void suspend() {
     _suspended = true;
-    clear();
+    _generation++;
+    _cancelRetries();
+    for (final waiter in _waiting) {
+      if (!waiter.gate.isCompleted) waiter.gate.complete(false);
+    }
+    _waiting.clear();
+    _active = 0;
+    for (final key in _inFlight.keys) {
+      if (!_done.contains(key)) _cache.remove(key);
+    }
+    _inFlight.clear();
   }
 
-  void resume() => _suspended = false;
+  bool get suspended => _suspended;
+
+  void resume() {
+    if (!_suspended) return;
+    _suspended = false;
+    epoch.value++;
+  }
+}
+
+/// One grid thumbnail. Asks the cache when built, asks again after a pause
+/// ends, and hands its queue slot back when it scrolls away.
+class _ThumbnailImage extends StatefulWidget {
+  const _ThumbnailImage({
+    required this.cache,
+    required this.provider,
+    required this.device,
+    required this.item,
+    required this.onImageError,
+  });
+  final _ThumbnailCache cache;
+  final UsbMediaProvider provider;
+  final UsbDevice device;
+  final UsbMedia item;
+  final ImageErrorListener onImageError;
+
+  @override
+  State<_ThumbnailImage> createState() => _ThumbnailImageState();
+}
+
+class _ThumbnailImageState extends State<_ThumbnailImage> {
+  @override
+  void dispose() {
+    widget.cache.release(widget.device, widget.item);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+    valueListenable: widget.cache.epoch,
+    builder: (context, _, _) => FutureBuilder<Uint8List?>(
+      future: widget.cache.get(widget.provider, widget.device, widget.item),
+      builder: (context, snapshot) {
+        final data = snapshot.data;
+        if (data != null) {
+          return Ink.image(
+            image: ResizeImage(MemoryImage(data), width: 256),
+            fit: BoxFit.cover,
+            onImageError: widget.onImageError,
+          );
+        }
+        // Only a finished lookup that produced nothing is "no preview"; while
+        // the request is queued the plain icon is shown.
+        final missing =
+            snapshot.connectionState == ConnectionState.done &&
+            !widget.cache.suspended;
+        return Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              widget.item.video
+                  ? FluentIcons.movies_and_tv_24_regular
+                  : FluentIcons.image_24_regular,
+              size: 40,
+            ),
+            if (missing) ...[
+              const SizedBox(height: 4),
+              Text(
+                context.tr('No preview'),
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+            ],
+          ],
+        );
+      },
+    ),
+  );
 }
 
 class _GalleryRow {
@@ -613,7 +739,8 @@ class _UsbImportScreenState extends State<UsbImportScreen>
     if (!mounted || generation != scanGeneration || importing) return;
     batchTimer?.cancel();
     batchTimer = null;
-    thumbs.suspend();
+    thumbs.clear();
+    thumbs.scanning = true;
     tabs.index = 0;
     setState(() {
       device = value;
@@ -665,6 +792,7 @@ class _UsbImportScreenState extends State<UsbImportScreen>
         batchTimer?.cancel();
         batchTimer = null;
         flush();
+        thumbs.scanning = false;
         if (!importing) thumbs.resume();
         if (mounted) {
           setState(() {
@@ -693,6 +821,7 @@ class _UsbImportScreenState extends State<UsbImportScreen>
         batchTimer?.cancel();
         batchTimer = null;
         flush();
+        thumbs.scanning = false;
         if (!importing) thumbs.resume();
         final reconciled = catalog.matchesScan(
           objectIds: itemIds,
@@ -752,6 +881,7 @@ class _UsbImportScreenState extends State<UsbImportScreen>
     await mediaSubscription?.cancel();
     if (!mounted || generation != scanGeneration) return;
     flush();
+    thumbs.scanning = false;
     if (!importing) thumbs.resume();
     setState(() {
       loading = false;
@@ -806,9 +936,7 @@ class _UsbImportScreenState extends State<UsbImportScreen>
               Text(
                 '${context.tr('Media accepted')}: ${provider is UsbMediaScanAware ? scanProgress.mediaAccepted : items.length}',
               ),
-              Text(
-                '${context.tr('Catalog media')}: ${catalog.totalCount}',
-              ),
+              Text('${context.tr('Catalog media')}: ${catalog.totalCount}'),
               Text(
                 '${context.tr('Visible after filters')}: ${currentView().items.length}',
               ),
@@ -1809,36 +1937,23 @@ class _UsbImportScreenState extends State<UsbImportScreen>
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  FutureBuilder<Uint8List?>(
-                    future: thumbs.get(provider!, device, item),
-                    builder: (context, snapshot) => snapshot.data == null
-                        ? Icon(
-                            item.video
-                                ? FluentIcons.movies_and_tv_24_regular
-                                : FluentIcons.image_24_regular,
-                            size: 40,
-                          )
-                        : Ink.image(
-                            image: ResizeImage(
-                              MemoryImage(snapshot.data!),
-                              width: 256,
-                            ),
-                            fit: BoxFit.cover,
-                            onImageError: (error, stack) {
-                              if (mounted && thumbnailWarning == null) {
-                                WidgetsBinding.instance.addPostFrameCallback((
-                                  _,
-                                ) {
-                                  if (mounted && thumbnailWarning == null) {
-                                    setState(
-                                      () => thumbnailWarning =
-                                          'Some previews could not be decoded.',
-                                    );
-                                  }
-                                });
-                              }
-                            },
-                          ),
+                  _ThumbnailImage(
+                    cache: thumbs,
+                    provider: provider!,
+                    device: device,
+                    item: item,
+                    onImageError: (error, stack) {
+                      if (mounted && thumbnailWarning == null) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (mounted && thumbnailWarning == null) {
+                            setState(
+                              () => thumbnailWarning =
+                                  'Some previews could not be decoded.',
+                            );
+                          }
+                        });
+                      }
+                    },
                   ),
                   Positioned.fill(
                     child: InkWell(
@@ -2050,12 +2165,16 @@ class _UsbImportScreenState extends State<UsbImportScreen>
         key: const ValueKey('media-gallery'),
         controller: scrollController,
         slivers: [
-          if (filterActive && (view.items.isNotEmpty || view.folders.isNotEmpty))
+          if (filterActive &&
+              (view.items.isNotEmpty || view.folders.isNotEmpty))
             SliverToBoxAdapter(
               child: Container(
                 key: const ValueKey('active-filter-banner'),
                 margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
                 decoration: BoxDecoration(
                   color: Theme.of(context).colorScheme.secondaryContainer,
                   borderRadius: BorderRadius.circular(10),
@@ -2076,9 +2195,9 @@ class _UsbImportScreenState extends State<UsbImportScreen>
                               : 'Origin filter active.',
                         ),
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.onSecondaryContainer,
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSecondaryContainer,
                         ),
                       ),
                     ),
@@ -2228,9 +2347,9 @@ class _UsbImportScreenState extends State<UsbImportScreen>
                           key: const ValueKey('active-filter-empty-details'),
                           style: Theme.of(context).textTheme.bodySmall
                               ?.copyWith(
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurfaceVariant,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
                               ),
                         ),
                       ),
@@ -2331,7 +2450,9 @@ class _UsbImportScreenState extends State<UsbImportScreen>
                       if (devices.length > 1)
                         for (final entry in devices)
                           ListTile(
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                            ),
                             title: Text(entry.name),
                             subtitle: Text(
                               entry.isAppleMobile
@@ -2547,9 +2668,7 @@ class _UsbImportScreenState extends State<UsbImportScreen>
                     if (deviceError != null)
                       Text(
                         context.tr(
-                          items.isEmpty
-                              ? deviceError!
-                              : 'Could not refresh device status. Existing media remains available.',
+                          items.isEmpty ? deviceError! : 'Could not refresh device status. Existing media remains available.',
                         ),
                         maxLines: scanPanelCollapsed ? 1 : null,
                         overflow: scanPanelCollapsed

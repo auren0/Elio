@@ -88,6 +88,19 @@ class ThumbnailGalleryProvider extends GalleryProvider {
   Future<Uint8List?> thumbnail(UsbDevice device, UsbMedia item) async => bytes;
 }
 
+/// Keeps the scan open until [finish] so tests can look at the gallery
+/// while discovery is still running.
+class OpenScanProvider extends GalleryProvider {
+  OpenScanProvider(super.entries);
+  final finish = Completer<void>();
+  @override
+  Stream<UsbMedia> media(UsbDevice device) async* {
+    enumerations++;
+    yield* Stream.fromIterable(entries);
+    await finish.future;
+  }
+}
+
 class FlakyThumbnailProvider extends GalleryProvider {
   FlakyThumbnailProvider(super.entries);
   int failures = 1;
@@ -339,6 +352,50 @@ void main() {
       await tester.tap(find.text('cam.jpg'));
       await tester.pump();
       expect(provider.thumbnails, requests);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+  testWidgets('loads thumbnails while the scan is still running', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final provider = OpenScanProvider(sample);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: UsbImportScreen(provider: provider)),
+        ),
+      );
+      await waitFor(tester, find.text('cam.jpg'));
+      final clock = Stopwatch()..start();
+      while (provider.thumbnails == 0 &&
+          clock.elapsed < const Duration(seconds: 2)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await tester.pump();
+      }
+      expect(provider.finish.isCompleted, isFalse);
+      expect(provider.thumbnails, greaterThan(0));
+      provider.finish.complete();
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+  testWidgets('shows a clear placeholder when a preview is unavailable', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final provider = GalleryProvider(sample);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: UsbImportScreen(provider: provider)),
+        ),
+      );
+      await waitFor(tester, find.text('cam.jpg'));
+      final clock = Stopwatch()..start();
+      while (find.text('No preview').evaluate().isEmpty &&
+          clock.elapsed < const Duration(seconds: 2)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await tester.pump();
+      }
+      expect(find.text('No preview'), findsWidgets);
       await tester.pumpWidget(const SizedBox());
     });
   });

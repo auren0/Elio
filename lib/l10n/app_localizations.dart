@@ -189,6 +189,7 @@ const _ru = <String, String>{
   'Visible after filters': 'Видно после фильтров',
   'Thumbnails loaded (session)': 'Миниатюр загружено (сеанс)',
   'Thumbnails unavailable': 'Миниатюры недоступны',
+  'No preview': 'Нет превью',
   'Thumbnail errors': 'Ошибок миниатюр',
   'Catalog counts do not match discovery. Retry the scan.': 'Количество файлов в каталоге не совпадает с результатом обнаружения. Повторите сканирование.',
   'Some iPhone screenshots cannot be identified over USB. Recognition uses explicit names, folders and supported embedded capture metadata. Other images remain in Photos and All.': 'Некоторые снимки экрана iPhone невозможно распознать по USB. Распознавание использует явные имена файлов и папок и поддерживаемые встроенные метаданные снимка. Остальные изображения остаются во вкладках «Фото» и «Все».',
