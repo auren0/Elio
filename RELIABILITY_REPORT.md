@@ -28,8 +28,8 @@ The PC keeps the copies locked until the phone signals that the system dialog en
 
 ### Verification
 
-- Last full automated run: {TESTS}; `flutter analyze --no-pub`: {ANALYZE}.
-- Installer: `build/installer/Elio-Setup.exe` rebuilt from a clean Release build (`Elio.exe`, `elio_wpd.exe` and runtime DLLs); Android release APK built and signed with the release key: {APK}.
+- Last full automated run: `flutter test --no-pub --concurrency=1`: 492 passed, 3 skipped (live-device tests), 0 failed; `flutter analyze --no-pub`: 59 info-level `deprecated_member_use` findings (the same count as before this release work; no errors or warnings).
+- Installer: `build/installer/Elio-Setup.exe` rebuilt from a clean Release build (`Elio.exe`, `elio_wpd.exe` and runtime DLLs); Android release APK built and signed with the release key: not built here because `android/key.properties` does not exist on this machine; a debug APK builds with application ID `io.github.auren0.elio`, label Elio, version 1.0.0.
 - Not verified: any real-device Move (steps in `RC1_CHECKLIST.md`, section G); native Kotlin on hardware; Android 11/13/14+ differences; installer upgrade and uninstall; videos over 1 GB.
 
 ### Known limits
