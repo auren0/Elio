@@ -1442,9 +1442,19 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
             tooltip: 'Developer Options',
             onSelected: (value) {
               if (value == 'toggle_move_test') {
-                setState(() {
-                  AndroidMoveTestGate.setTestMode(!AndroidMoveTestGate.isTestModeEnabled);
-                });
+                try {
+                  setState(() {
+                    AndroidMoveTestGate.setTestMode(!AndroidMoveTestGate.isTestModeEnabled);
+                  });
+                } on StateError {
+                  // The gate refuses test mode in release builds; say so
+                  // instead of leaving the menu item looking dead.
+                  setState(
+                    () => phoneStatus = const _UiMessage(
+                      'Move test mode exists only in debug builds. This is a release build, so it cannot be enabled.',
+                    ),
+                  );
+                }
               }
             },
             itemBuilder: (context) => [
@@ -1459,7 +1469,12 @@ class _AndroidCompanionScreenState extends State<AndroidCompanionScreen> {
                       size: 20,
                     ),
                     const SizedBox(width: 8),
-                    const Text('Enable Move Test Mode'),
+                    const Flexible(
+                      child: Text(
+                        'Enable Move Test Mode',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ],
                 ),
               ),

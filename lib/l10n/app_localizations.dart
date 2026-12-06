@@ -387,6 +387,7 @@ const _ru = <String, String>{
   'Play': 'Воспроизвести',
   'Pause': 'Пауза',
   'Mute': 'Выключить звук',
+  'Move test mode exists only in debug builds. This is a release build, so it cannot be enabled.': 'Тестовый режим Move есть только в debug-сборке. Это release-сборка, включить его нельзя.',
   'Checking that the receiver is running…': 'Проверяю, запущен ли приём на компьютере…',
   'The receiver is not running. On the computer open Elio and start receiving, check that both devices are on the same Wi-Fi and that the firewall allows Elio, then try again. Nothing was copied; the originals were not touched.': 'Приёмник не запущен. На компьютере откройте Elio и запустите приём, проверьте, что оба устройства в одной сети Wi-Fi и брандмауэр разрешает Elio, и повторите. Ничего не скопировано, оригиналы не затронуты.',
   'Volume': 'Громкость',

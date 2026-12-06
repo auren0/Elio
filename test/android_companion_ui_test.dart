@@ -601,4 +601,57 @@ void main() {
       );
     });
   });
+
+  group('Move test mode through the Developer Options menu', () {
+    Future<void> open(WidgetTester tester, {required int picked}) async {
+      tester.view.physicalSize = const Size(800, 6000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(() => AndroidMoveTestGate.setTestMode(false));
+      AndroidMoveTestGate.setTestMode(false);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AndroidCompanionScreen(
+            initialAddresses: const [_loopback],
+            debugIdentity: own,
+            initialPeers: const [],
+            debugPhoneSelection: [
+              for (var i = 0; i < picked; i++)
+                {'token': 't$i', 'name': 'p$i.jpg', 'uri': 'u$i', 'size': 1},
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> toggle(WidgetTester tester) async {
+      await tester.tap(find.byKey(const ValueKey('companion-dev-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Enable Move Test Mode'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('menu item enables it and the Move panel appears', (
+      tester,
+    ) async {
+      await open(tester, picked: 2);
+      expect(find.byKey(const ValueKey('phone-test-move')), findsNothing);
+      await toggle(tester);
+      expect(AndroidMoveTestGate.isTestModeEnabled, isTrue);
+      expect(find.byKey(const ValueKey('phone-test-move')), findsOneWidget);
+      await toggle(tester);
+      expect(AndroidMoveTestGate.isTestModeEnabled, isFalse);
+      expect(find.byKey(const ValueKey('phone-test-move')), findsNothing);
+    });
+
+    testWidgets('with nothing selected the mode is on but no panel shows', (
+      tester,
+    ) async {
+      await open(tester, picked: 0);
+      await toggle(tester);
+      expect(AndroidMoveTestGate.isTestModeEnabled, isTrue);
+      expect(find.byKey(const ValueKey('phone-test-move')), findsNothing);
+    });
+  });
 }
