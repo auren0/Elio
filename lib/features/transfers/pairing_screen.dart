@@ -445,6 +445,16 @@ class _PairingScreenState extends State<PairingScreen> {
           note = const _UiMessage('Pairing expired. Start pairing again.');
         });
       }
+    } on PairingUnavailable {
+      if (mounted && !cancelled) {
+        setState(() {
+          phase = ListenerPhase.failed;
+          pairingState = PairingUiState.failed;
+          note = const _UiMessage(
+            'Pairing is not running on the computer. On the computer open Elio and press Start pairing, check that both devices are on the same Wi-Fi and that the address is correct, then try again.',
+          );
+        });
+      }
     } catch (error) {
       if (mounted) {
         setState(() {

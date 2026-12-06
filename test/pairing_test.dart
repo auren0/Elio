@@ -541,6 +541,102 @@ void main() {
     });
   });
 
+  group('pairing when the computer is not in pairing mode', () {
+    PairingSession initiator({
+      Duration peerHelloTimeout = const Duration(seconds: 10),
+    }) => PairingSession(
+      identity: a,
+      trust: TrustedDeviceStore(storage: MemoryStorage()),
+      confirm: (_, _) async => true,
+      peerHelloTimeout: peerHelloTimeout,
+    );
+
+    test('nothing listening: fails fast with PairingUnavailable', () async {
+      final closed = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = closed.port;
+      await closed.close();
+      final clock = Stopwatch()..start();
+      await expectLater(
+        initiator().connect('127.0.0.1', port),
+        throwsA(isA<PairingUnavailable>()),
+      );
+      expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+    });
+
+    test('a peer that accepts but never speaks times out', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final held = <Socket>[];
+      server.listen(held.add);
+      addTearDown(() async {
+        for (final socket in held) {
+          socket.destroy();
+        }
+        await server.close();
+      });
+      final clock = Stopwatch()..start();
+      await expectLater(
+        initiator(
+          peerHelloTimeout: const Duration(milliseconds: 300),
+        ).connect('127.0.0.1', server.port),
+        throwsA(isA<PairingUnavailable>()),
+      );
+      expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+    });
+
+    test('cancel interrupts the wait at once', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final held = <Socket>[];
+      server.listen(held.add);
+      addTearDown(() async {
+        for (final socket in held) {
+          socket.destroy();
+        }
+        await server.close();
+      });
+      final session = initiator();
+      final clock = Stopwatch()..start();
+      final result = expectLater(
+        session.connect('127.0.0.1', server.port),
+        throwsA(anything),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      session.cancel();
+      await result;
+      expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+    });
+
+    testWidgets('sender UI explains that pairing is not running and stays usable', (
+      tester,
+    ) async {
+      await tester.runAsync(() async {
+        FlutterSecureStorage.setMockInitialValues({
+          'elio_device_identity_v1': jsonEncode(a.toJson()),
+        });
+        final port = await availableLoopbackPort();
+        await tester.pumpWidget(MaterialApp(home: PairingScreen(port: port)));
+        final hostField = find.byKey(const ValueKey('pairing-host'));
+        await tester.ensureVisible(hostField);
+        await tester.enterText(hostField, '127.0.0.1');
+        final connectButton = find.byKey(const ValueKey('pairing-connect'));
+        await waitForEnabled(tester, connectButton);
+        await tester.ensureVisible(connectButton);
+        await tester.pump();
+        await tester.tap(connectButton);
+        for (
+          var i = 0;
+          i < 100 && find.textContaining('Pairing is not running').evaluate().isEmpty;
+          i++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          await tester.pump();
+        }
+        expect(find.textContaining('Pairing is not running'), findsOneWidget);
+        await waitForEnabled(tester, connectButton);
+        await tester.pumpWidget(const SizedBox());
+      });
+    });
+  });
+
   testWidgets('sender UI connects and confirms the receiver code', (
     tester,
   ) async {

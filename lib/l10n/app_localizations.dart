@@ -387,6 +387,7 @@ const _ru = <String, String>{
   'Play': 'Воспроизвести',
   'Pause': 'Пауза',
   'Mute': 'Выключить звук',
+  'Pairing is not running on the computer. On the computer open Elio and press Start pairing, check that both devices are on the same Wi-Fi and that the address is correct, then try again.': 'Сопряжение на ПК не запущено. На компьютере откройте Elio и нажмите «Начать сопряжение», проверьте, что оба устройства в одной сети Wi-Fi и адрес указан верно, затем повторите.',
   'The computer closed the connection before the transfer started (it was busy or restarted receiving). Nothing was copied; the originals were not touched. Try again.': 'Компьютер закрыл соединение до начала передачи (он был занят или перезапустил приём). Ничего не скопировано, оригиналы не затронуты. Повторите.',
   'The computer closed the connection before approving the file. Nothing was copied; the originals were not touched. Try again.': 'Компьютер закрыл соединение, не подтвердив файл. Ничего не скопировано, оригиналы не затронуты. Повторите.',
   'The computer closed the connection before confirming the copy, so it is not verified. The original was not touched and Move did not run. Try again.': 'Компьютер закрыл соединение, не подтвердив копию, поэтому она не проверена. Оригинал не затронут, Move не выполнялся. Повторите.',

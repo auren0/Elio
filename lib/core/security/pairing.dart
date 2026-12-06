@@ -21,6 +21,15 @@ enum PairingStep {
   completed,
 }
 
+/// The computer did not answer as a pairing listener: nothing is listening on
+/// the pairing port, it is unreachable, or it never sent its identity.
+class PairingUnavailable implements Exception {
+  const PairingUnavailable([this.cause]);
+  final Object? cause;
+  @override
+  String toString() => 'Pairing unavailable${cause == null ? '' : ': $cause'}';
+}
+
 /// A pairing is bound to fresh nonces, both certificates and both roles. Each
 /// endpoint proves possession of its private key before the code is shown and
 /// signs its confirmation, so a network attacker cannot approve on its behalf.
@@ -31,6 +40,8 @@ class PairingSession {
     required this.confirm,
     this.localDeviceName,
     this.timeout = const Duration(minutes: 2),
+    this.connectTimeout = const Duration(seconds: 8),
+    this.peerHelloTimeout = const Duration(seconds: 10),
   });
 
   final DeviceIdentity identity;
@@ -38,6 +49,13 @@ class PairingSession {
   final Future<bool> Function(TrustedDevice peer, String code) confirm;
   final String? localDeviceName;
   final Duration timeout;
+
+  /// The initiator gives up on a computer that does not accept the connection
+  /// or send its identity within these; the overall [timeout] still bounds the
+  /// part where a person has to compare and confirm the code.
+  final Duration connectTimeout;
+  final Duration peerHelloTimeout;
+  ConnectionTask<Socket>? _connecting;
   Socket? _socket;
   ServerSocket? _server;
   bool _cancelled = false;
@@ -47,6 +65,7 @@ class PairingSession {
     if (_cancelled) return;
     _cancelled = true;
     _cancel.complete();
+    _connecting?.cancel();
     _socket?.destroy();
     _server?.close();
   }
@@ -57,14 +76,36 @@ class PairingSession {
     void Function(PairingStep step)? onStep,
   }) => _run(() async {
     onStep?.call(PairingStep.starting);
-    final socket = await Socket.connect(host, port, timeout: timeout);
+    final Socket socket;
+    try {
+      final task = await Socket.startConnect(host, port);
+      _connecting = task;
+      if (_cancelled) task.cancel();
+      socket = await task.socket.timeout(
+        connectTimeout,
+        onTimeout: () {
+          task.cancel();
+          throw TimeoutException('Connecting timed out', connectTimeout);
+        },
+      );
+    } catch (error) {
+      if (_cancelled) throw StateError('Pairing cancelled');
+      throw PairingUnavailable(error);
+    } finally {
+      _connecting = null;
+    }
     if (_cancelled) {
       socket.destroy();
       throw StateError('Pairing cancelled');
     }
     _socket = socket;
     onStep?.call(PairingStep.connected);
-    return _exchange(socket, true, onStep: onStep);
+    return _exchange(
+      socket,
+      true,
+      onStep: onStep,
+      helloTimeout: peerHelloTimeout,
+    );
   });
 
   Future<TrustedDevice> listen(
@@ -110,6 +151,7 @@ class PairingSession {
     Socket socket,
     bool initiator, {
     void Function(PairingStep step)? onStep,
+    Duration? helloTimeout,
   }) async {
     final chunks = StreamIterator<Uint8List>(socket);
     final pending = <int>[];
@@ -151,7 +193,12 @@ class PairingSession {
       if (sanitizedLocalName.isNotEmpty) 'deviceName': sanitizedLocalName,
     };
     await send(hello);
-    final remote = await read();
+    final remote = helloTimeout == null
+        ? await read()
+        : await read().timeout(
+            helloTimeout,
+            onTimeout: () => throw const PairingUnavailable('no identity'),
+          );
     if ((remote.length != 5 && remote.length != 6) ||
         remote['version'] != 1 ||
         remote['role'] != (initiator ? 'receiver' : 'initiator') ||
