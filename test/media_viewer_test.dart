@@ -39,7 +39,81 @@ class Provider implements UsbMediaProvider {
           : Stream.value(content));
 }
 
+class CountingProvider extends Provider {
+  final reads = <String, int>{};
+  @override
+  Stream<List<int>> original(UsbDevice device, UsbMedia item) {
+    reads[item.id] = (reads[item.id] ?? 0) + 1;
+    return super.original(device, item);
+  }
+}
+
+Future<void> _pumpUntil(WidgetTester tester, bool Function() done) async {
+  for (var i = 0; i < 200 && !done(); i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await tester.pump();
+  }
+}
+
 void main() {
+  testWidgets('shows the gallery preview while the original is loading', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final provider = Provider()..controller = StreamController<List<int>>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaViewer(
+            provider: provider,
+            device: phone,
+            items: photos,
+            initialIndex: 0,
+            previewFor: (_) async => Uint8List.fromList(png),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () => find.byKey(const ValueKey('viewer-preview')).evaluate().isNotEmpty,
+      );
+      expect(find.byKey(const ValueKey('viewer-preview')), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+  testWidgets('copies the next photo ahead and reuses it on navigation', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final provider = CountingProvider();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaViewer(
+            provider: provider,
+            device: phone,
+            items: photos,
+            initialIndex: 0,
+          ),
+        ),
+      );
+      await _pumpUntil(tester, () => provider.reads['2'] == 1);
+      expect(provider.reads, {'1': 1, '2': 1});
+      // Let the prefetch copy finish, then open the neighbour.
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await tester.tap(find.byTooltip('Next'));
+      await tester.pump();
+      expect(find.text('second.png'), findsOneWidget);
+      await _pumpUntil(
+        tester,
+        () => find.byType(InteractiveViewer).evaluate().isNotEmpty,
+      );
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      // The first photo is copied again as the neighbour, the second is not.
+      await _pumpUntil(tester, () => provider.reads['1'] == 2);
+      expect(provider.reads['2'], 1);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
   for (final language in ['en', 'ru']) {
     testWidgets('USB original unavailable has a distinct $language message', (
       tester,

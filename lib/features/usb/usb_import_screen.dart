@@ -1868,6 +1868,7 @@ class _UsbImportScreenState extends State<UsbImportScreen>
             device: device,
             items: visibleItems,
             initialIndex: visibleItems.indexOf(item),
+            previewFor: (entry) => thumbs.get(provider!, device, entry),
             settings: widget.settings,
             externalMediaLauncher: widget.externalMediaLauncher,
             externalStagingRoot: widget.externalStagingRoot,

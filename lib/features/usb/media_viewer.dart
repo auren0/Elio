@@ -38,6 +38,7 @@ class MediaViewer extends StatefulWidget {
     this.settings,
     this.externalMediaLauncher,
     this.externalStagingRoot,
+    this.previewFor,
   });
   final UsbMediaProvider provider;
   final UsbDevice device;
@@ -46,17 +47,71 @@ class MediaViewer extends StatefulWidget {
   final AppearanceSettings? settings;
   final ExternalMediaLauncher? externalMediaLauncher;
   final Directory? externalStagingRoot;
+
+  /// Cheap, already-known preview (the gallery thumbnail) shown while the
+  /// original is still being copied from the phone.
+  final Future<Uint8List?> Function(UsbMedia item)? previewFor;
   @override
   State<MediaViewer> createState() => _MediaViewerState();
 }
 
 class _MediaViewerState extends State<MediaViewer> {
   static const _window = MethodChannel('elio/viewer_window');
+
+  /// Largest image copied ahead of time; bigger files and videos are only
+  /// copied when opened, so a neighbour never competes with the current item
+  /// for the USB link for long.
+  static const _prefetchLimit = 48 * 1024 * 1024;
   late int index = widget.initialIndex;
   bool fullscreen = false;
+  int _direction = 1;
+  final _prefetched = <String, ViewerStage>{};
+  ViewerStage? _handoff;
+  int _prefetchRun = 0;
+
   void navigate(int delta) {
     final next = index + delta;
-    if (next >= 0 && next < widget.items.length) setState(() => index = next);
+    if (next < 0 || next >= widget.items.length) return;
+    _direction = delta < 0 ? -1 : 1;
+    // A neighbour that was copied ahead of time is handed to its viewer.
+    _handoff = _prefetched.remove(widget.items[next].id);
+    setState(() => index = next);
+  }
+
+  /// Copies the neighbours of the open item once it is on screen, in the
+  /// direction of travel first, one at a time.
+  Future<void> _prefetchNeighbours() async {
+    final run = ++_prefetchRun;
+    final order = [
+      index + _direction,
+      index - _direction,
+    ].where((i) => i >= 0 && i < widget.items.length).toList();
+    final keep = {for (final i in order) widget.items[i].id};
+    for (final id
+        in _prefetched.keys.where((id) => !keep.contains(id)).toList()) {
+      unawaited(_prefetched.remove(id)!.dispose());
+    }
+    for (final i in order) {
+      final item = widget.items[i];
+      final size = item.size;
+      if (item.video ||
+          size == null ||
+          size > _prefetchLimit ||
+          _prefetched.containsKey(item.id)) {
+        continue;
+      }
+      if (!mounted || run != _prefetchRun) return;
+      final stage = ViewerStage(widget.provider, widget.device, item);
+      _prefetched[item.id] = stage;
+      try {
+        await stage.start();
+      } catch (error) {
+        // Not adopted yet: forget it so opening the item retries from scratch.
+        debugPrint('Viewer prefetch skipped: $error');
+        if (identical(_prefetched[item.id], stage)) _prefetched.remove(item.id);
+        await stage.dispose();
+      }
+    }
   }
 
   Future<void> toggleFullscreen() async {
@@ -77,6 +132,11 @@ class _MediaViewerState extends State<MediaViewer> {
 
   @override
   void dispose() {
+    _prefetchRun++;
+    for (final stage in _prefetched.values) {
+      unawaited(stage.dispose());
+    }
+    _prefetched.clear();
     if (fullscreen && Platform.isWindows) {
       unawaited(_window.invokeMethod<void>('fullscreen', false));
     }
@@ -126,6 +186,9 @@ class _MediaViewerState extends State<MediaViewer> {
                   provider: widget.provider,
                   device: widget.device,
                   item: item,
+                  stage: _handoff,
+                  previewFor: widget.previewFor,
+                  onLoaded: () => unawaited(_prefetchNeighbours()),
                   settings: widget.settings,
                   externalMediaLauncher: widget.externalMediaLauncher,
                   externalStagingRoot: widget.externalStagingRoot,
@@ -152,6 +215,9 @@ class _ViewerItem extends StatefulWidget {
     required this.provider,
     required this.device,
     required this.item,
+    required this.onLoaded,
+    this.stage,
+    this.previewFor,
     this.settings,
     this.externalMediaLauncher,
     this.externalStagingRoot,
@@ -159,6 +225,11 @@ class _ViewerItem extends StatefulWidget {
   final UsbMediaProvider provider;
   final UsbDevice device;
   final UsbMedia item;
+
+  /// A copy started earlier by the viewer; this item takes ownership of it.
+  final ViewerStage? stage;
+  final Future<Uint8List?> Function(UsbMedia item)? previewFor;
+  final VoidCallback onLoaded;
   final AppearanceSettings? settings;
   final ExternalMediaLauncher? externalMediaLauncher;
   final Directory? externalStagingRoot;
@@ -167,11 +238,9 @@ class _ViewerItem extends StatefulWidget {
 }
 
 class _ViewerItemState extends State<_ViewerItem> {
-  late final ViewerStage stage = ViewerStage(
-    widget.provider,
-    widget.device,
-    widget.item,
-  );
+  late final ViewerStage stage =
+      widget.stage ?? ViewerStage(widget.provider, widget.device, widget.item);
+  Uint8List? preview;
   final transform = TransformationController();
   final viewportKey = GlobalKey();
   Size? viewportSize;
@@ -214,6 +283,18 @@ class _ViewerItemState extends State<_ViewerItem> {
   void initState() {
     super.initState();
     unawaited(load());
+    unawaited(_loadPreview());
+  }
+
+  Future<void> _loadPreview() async {
+    try {
+      final bytes = await widget.previewFor?.call(widget.item);
+      if (mounted && file == null && bytes != null) {
+        setState(() => preview = bytes);
+      }
+    } catch (error) {
+      debugPrint('Viewer preview unavailable: $error');
+    }
   }
 
   Future<void> load() async {
@@ -257,7 +338,10 @@ class _ViewerItemState extends State<_ViewerItem> {
               (widget.settings?.autoplayVideos ?? false),
         );
       }
-      if (mounted) setState(() => file = result);
+      if (mounted) {
+        setState(() => file = result);
+        widget.onLoaded();
+      }
     } catch (e) {
       debugPrint('Media viewer failed: $e');
       if (mounted) setState(() => error = e);
@@ -316,7 +400,8 @@ class _ViewerItemState extends State<_ViewerItem> {
       _setVolume(0);
       return;
     }
-    final saved = widget.settings?.videoPreMuteVolume ??
+    final saved =
+        widget.settings?.videoPreMuteVolume ??
         AppearanceSettings.defaultVideoVolume;
     _setVolume(saved > 0 ? saved : AppearanceSettings.defaultVideoVolume);
   }
@@ -356,17 +441,36 @@ class _ViewerItemState extends State<_ViewerItem> {
       );
     }
     if (file == null) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const CircularProgressIndicator(),
-            const SizedBox(height: 16),
-            Text(
-              '${context.tr('Loading from phone')} (${(copied / 1048576).toStringAsFixed(1)} MiB)',
+      final spinner = Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const CircularProgressIndicator(),
+          const SizedBox(height: 16),
+          Text(
+            '${context.tr('Loading from phone')} (${(copied / 1048576).toStringAsFixed(1)} MiB)',
+          ),
+        ],
+      );
+      final shown = preview;
+      if (shown == null) return Center(child: spinner);
+      // The thumbnail is already here: show it at once and let the full file
+      // replace it when the copy finishes.
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          Image.memory(
+            shown,
+            key: const ValueKey('viewer-preview'),
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+          ),
+          Center(
+            child: Card(
+              child: Padding(padding: const EdgeInsets.all(16), child: spinner),
             ),
-          ],
-        ),
+          ),
+        ],
       );
     }
     if (!widget.item.video) {
