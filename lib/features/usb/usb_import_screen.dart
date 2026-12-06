@@ -2763,28 +2763,31 @@ class _UsbImportScreenState extends State<UsbImportScreen>
                 ),
               ),
             if (catalog.serviceCount > 0)
-              Row(
-                key: const ValueKey('service-files-bar'),
-                children: [
-                  Expanded(
-                    child: Text(
-                      context.trf(
-                        catalog.showServiceFiles
-                            ? 'Service files shown: {count}'
-                            : 'Service files hidden: {count}',
-                        {'count': '${catalog.serviceCount}'},
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  key: const ValueKey('service-files-bar'),
+                  children: [
+                    Expanded(
+                      child: Text(
+                        context.trf(
+                          catalog.showServiceFiles
+                              ? 'Service files shown: {count}'
+                              : 'Service files hidden: {count}',
+                          {'count': '${catalog.serviceCount}'},
+                        ),
+                        style: Theme.of(context).textTheme.bodySmall,
                       ),
-                      style: Theme.of(context).textTheme.bodySmall,
                     ),
-                  ),
-                  TextButton(
-                    key: const ValueKey('toggle-service-files'),
-                    onPressed: importing ? null : _toggleServiceFiles,
-                    child: Text(
-                      context.tr(catalog.showServiceFiles ? 'Hide' : 'Show'),
+                    TextButton(
+                      key: const ValueKey('toggle-service-files'),
+                      onPressed: importing ? null : _toggleServiceFiles,
+                      child: Text(
+                        context.tr(catalog.showServiceFiles ? 'Hide' : 'Show'),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             if (category == MediaCategory.folders && folderKey != null)
               Row(

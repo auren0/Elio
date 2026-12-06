@@ -399,7 +399,9 @@ void main() {
         ),
       ];
     await tester.pumpWidget(
-      MaterialApp(home: Scaffold(body: UsbImportScreen(provider: provider))),
+      MaterialApp(
+        home: Scaffold(body: UsbImportScreen(provider: provider)),
+      ),
     );
     for (var i = 0; i < 20; i++) {
       await tester.pump(const Duration(milliseconds: 100));
@@ -407,6 +409,10 @@ void main() {
     expect(find.text('photo.jpg'), findsOneWidget);
     expect(find.text('.2.jpg'), findsNothing);
     expect(find.text('Service files hidden: 1'), findsOneWidget);
+    // The row sits in 6 px of vertical padding above and below.
+    final bar = find.byKey(const ValueKey('service-files-bar'));
+    final padded = find.ancestor(of: bar, matching: find.byType(Padding)).first;
+    expect(tester.getSize(padded).height - tester.getSize(bar).height, 12);
     final toggle = find.byKey(const ValueKey('toggle-service-files'));
     await tester.ensureVisible(toggle);
     await tester.tap(toggle);
